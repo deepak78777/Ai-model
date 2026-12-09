@@ -141,10 +141,11 @@ The Video Explorer also searches Wikimedia Commons without an API key. It uses
 Commons' file metadata to find video files labelled **Public domain**, **CC0**,
 **CC BY**, or **CC BY-SA**, filters out unsupported licenses and files over 250 MB,
 and shows the file's source page and license. If an exact topic returns no videos,
-ClipGenius can retry with Wikimedia's spelling suggestion. Select **Use this licensed video** to
-download it for Faster-Whisper transcription and clip rendering. The Export Studio
-provides a source-attribution text file; retain it and comply with the applicable
-license, including ShareAlike terms where required.
+ClipGenius accepts close spelling corrections and tries a few shorter keyword searches
+for long topics. Select **Use this licensed video** to download it for Faster-Whisper
+transcription and clip rendering. The Export Studio provides a source-attribution text
+file; retain it and comply with the applicable license, including ShareAlike terms
+where required.
 
 The app only downloads direct files hosted on `upload.wikimedia.org`; it does not
 download YouTube videos or accept arbitrary media URLs. Search can return no results

@@ -333,10 +333,16 @@ def render_video_explorer() -> None:
     licensed_videos = st.session_state.licensed_videos
     if licensed_videos:
         if licensed_videos[0].get("search_query"):
-            st.text(
-                f"Wikimedia suggested a spelling correction: "
-                f"{licensed_videos[0]['search_query']}"
-            )
+            if licensed_videos[0].get("search_strategy") == "spelling":
+                st.caption(
+                    "Wikimedia suggested a spelling correction: "
+                    f"{licensed_videos[0]['search_query']}"
+                )
+            else:
+                st.caption(
+                    "No exact matches; showing results from a broader Commons search: "
+                    f"{licensed_videos[0]['search_query']}"
+                )
         commons_by_title = {item["file_title"]: item for item in licensed_videos}
         selected_title = st.selectbox(
             "Preview a reusable video",

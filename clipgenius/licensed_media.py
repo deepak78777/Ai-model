@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import html
 import logging
 import re
@@ -25,6 +26,16 @@ USER_AGENT = (
 )
 MAX_AUTOMATIC_RETRIES = 1
 MAX_AUTOMATIC_RETRY_DELAY = 3.0
+_COMMONS_QUERY_STOPWORDS = {
+    "a", "about", "after", "all", "an", "and", "are", "as", "at", "be", "been",
+    "before", "being", "but", "by", "can", "could", "did", "do", "does", "for",
+    "from", "had", "has", "have", "how", "if", "in", "into", "is", "it", "its",
+    "may", "more", "most", "of", "on", "or", "our", "should", "that", "the",
+    "their", "this", "through", "to", "under", "up", "using", "was", "we", "were",
+    "what", "when", "where", "which", "who", "why", "will", "with", "would", "your",
+    "explained", "exploring", "impact", "impacts", "transform", "transformed",
+    "transforming", "transforms", "workflow", "workflows",
+}
 
 
 def _plain_text(value: Any) -> str:
@@ -168,13 +179,46 @@ def _suggest_commons_query(query: str) -> str | None:
         not suggestion
         or len(suggestion) > 160
         or suggestion.casefold() == query.casefold()
+        or SequenceMatcher(
+            None,
+            " ".join(query.casefold().split()),
+            " ".join(suggestion.casefold().split()),
+        ).ratio()
+        < 0.6
     ):
         return None
     return suggestion
 
 
+def _broader_commons_queries(topic: str) -> list[str]:
+    words = [
+        word
+        for word in re.findall(r"[A-Za-z0-9]+", topic)
+        if word.casefold() not in _COMMONS_QUERY_STOPWORDS
+    ]
+    if len(words) < 2:
+        return []
+
+    candidates = []
+    if len(words) > 2:
+        candidates.append(words[:4])
+    candidates.extend((words[:2], words[-2:]))
+
+    original = " ".join(topic.split()).casefold()
+    queries: list[str] = []
+    seen: set[str] = set()
+    for candidate_words in candidates:
+        candidate = " ".join(candidate_words)
+        normalized = candidate.casefold()
+        if normalized == original or normalized in seen:
+            continue
+        seen.add(normalized)
+        queries.append(candidate)
+    return queries
+
+
 def search_licensed_videos(topic: str, limit: int = 8) -> list[dict[str, Any]]:
-    """Find reusable Commons videos, retrying once with Commons' spelling suggestion."""
+    """Find reusable Commons videos with spelling and bounded keyword fallbacks."""
     query = topic.strip()
     if not query:
         raise ValueError("Enter a topic to search for reusable videos.")
@@ -186,13 +230,25 @@ def search_licensed_videos(topic: str, limit: int = 8) -> list[dict[str, Any]]:
         return results
 
     suggested_query = _suggest_commons_query(query)
-    if not suggested_query:
-        return []
-    logger.info("Commons suggested a spelling correction for the search topic")
-    results = _search_commons_videos(suggested_query, result_limit)
-    for result in results:
-        result["search_query"] = suggested_query
-    return results
+    if suggested_query:
+        logger.info("Commons suggested a spelling correction for the search topic")
+        results = _search_commons_videos(suggested_query, result_limit)
+        for result in results:
+            result["search_query"] = suggested_query
+            result["search_strategy"] = "spelling"
+        if results:
+            return results
+
+    fallback_seed = suggested_query or query
+    for broader_query in _broader_commons_queries(fallback_seed):
+        logger.info("Trying a broader Commons search for: %s", broader_query)
+        results = _search_commons_videos(broader_query, result_limit)
+        if results:
+            for result in results:
+                result["search_query"] = broader_query
+                result["search_strategy"] = "broader"
+            return results
+    return []
 
 
 def probe_video_duration(video: dict[str, Any]) -> float:

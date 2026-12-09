@@ -390,6 +390,65 @@ class LicensedMediaTests(unittest.TestCase):
         )
 
     @patch("clipgenius.licensed_media.requests.get")
+    def test_long_generated_topic_falls_back_to_broader_terms(self, get):
+        exact_search = Mock()
+        exact_search.json.return_value = {"query": {"pages": {}}}
+        unrelated_suggestion = Mock()
+        unrelated_suggestion.json.return_value = {
+            "query": {"searchinfo": {"suggestion": "software engineering"}}
+        }
+        narrow_fallback = Mock()
+        narrow_fallback.json.return_value = {"query": {"pages": {}}}
+        broader_fallback = Mock()
+        broader_fallback.json.return_value = {
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "File:Generative AI lesson.webm",
+                        "imageinfo": [{
+                            "url": "https://upload.wikimedia.org/Generative_AI_lesson.webm",
+                            "descriptionurl": (
+                                "https://commons.wikimedia.org/wiki/"
+                                "File:Generative_AI_lesson.webm"
+                            ),
+                            "mime": "video/webm",
+                            "size": 1024,
+                            "extmetadata": {
+                                "LicenseShortName": {"value": "CC BY-SA 4.0"},
+                                "LicenseUrl": {
+                                    "value": "https://creativecommons.org/licenses/by-sa/4.0/"
+                                },
+                            },
+                        }],
+                    }
+                }
+            }
+        }
+        get.side_effect = [
+            exact_search,
+            unrelated_suggestion,
+            narrow_fallback,
+            broader_fallback,
+        ]
+
+        videos = search_licensed_videos(
+            "How Generative AI Is Transforming Software Engineering Workflows"
+        )
+
+        self.assertEqual(len(videos), 1)
+        self.assertEqual(videos[0]["title"], "Generative AI lesson.webm")
+        self.assertEqual(videos[0]["search_query"], "Generative AI")
+        self.assertEqual(videos[0]["search_strategy"], "broader")
+        self.assertEqual(
+            get.call_args_list[2].kwargs["params"]["gsrsearch"],
+            "Generative AI Software Engineering filetype:video",
+        )
+        self.assertEqual(
+            get.call_args_list[3].kwargs["params"]["gsrsearch"],
+            "Generative AI filetype:video",
+        )
+
+    @patch("clipgenius.licensed_media.requests.get")
     def test_search_paginates_past_unlicensed_matches(self, get):
         first_page = Mock()
         first_page.json.return_value = {
