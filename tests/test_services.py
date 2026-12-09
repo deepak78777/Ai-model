@@ -879,7 +879,7 @@ class TranscriptionUiTests(unittest.TestCase):
         self.assertIsNone(app.session_state["clip_start"])
         self.assertFalse(app.exception)
 
-    def test_clip_editor_replaces_subtitle_and_preserves_selection_timing(self):
+    def test_clip_editor_replaces_only_targeted_caption_and_keeps_other_lines(self):
         page = Path(__file__).resolve().parents[1] / "pages" / "04_Clip_Editor.py"
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "source.mp4"
@@ -887,11 +887,17 @@ class TranscriptionUiTests(unittest.TestCase):
             app = AppTest.from_file(str(page), default_timeout=30)
             app.session_state["source_video"] = str(source)
             app.session_state["transcript_sentences"] = [
-                {"start": 1.0, "end": 2.5, "text": "Spoken sentence."}
+                {"start": 1.0, "end": 2.0, "text": "First sentence."},
+                {"start": 2.0, "end": 3.0, "text": "Second sentence."},
+                {"start": 3.0, "end": 4.0, "text": "Third sentence."},
             ]
             app.run()
 
-            app.multiselect[0].select(app.multiselect[0].options[0]).run()
+            self.assertEqual(
+                app.multiselect[0].value,
+                list(app.multiselect[0].options),
+            )
+            app.multiselect[1].select(app.multiselect[1].options[1]).run()
             app.text_area[0].set_value("Replacement words").run()
             next(
                 button for button in app.button
@@ -899,11 +905,18 @@ class TranscriptionUiTests(unittest.TestCase):
             ).click().run()
 
         self.assertEqual(app.session_state["clip_start"], 1.0)
-        self.assertEqual(app.session_state["clip_end"], 2.5)
-        self.assertEqual(app.session_state["clip_text"], "Replacement words")
+        self.assertEqual(app.session_state["clip_end"], 4.0)
+        self.assertEqual(
+            app.session_state["clip_text"],
+            "First sentence. Replacement words Third sentence.",
+        )
         self.assertEqual(
             app.session_state["clip_subtitles"],
-            [{"start": 0.0, "end": 1.5, "text": "Replacement words"}],
+            [
+                {"start": 0.0, "end": 1.0, "text": "First sentence."},
+                {"start": 1.0, "end": 2.0, "text": "Replacement words"},
+                {"start": 2.0, "end": 3.0, "text": "Third sentence."},
+            ],
         )
         self.assertFalse(app.exception)
 
@@ -939,22 +952,38 @@ class ExportStudioUiTests(unittest.TestCase):
             app = AppTest.from_file(str(page), default_timeout=30)
             app.session_state["source_video"] = str(source)
             app.session_state["clip_start"] = 1.0
-            app.session_state["clip_end"] = 2.5
+            app.session_state["clip_end"] = 4.0
             app.session_state["original_transcript_sentences"] = [
-                {"start": 1.0, "end": 2.5, "text": "Original caption."}
+                {"start": 1.0, "end": 2.0, "text": "Original first."},
+                {"start": 2.0, "end": 3.0, "text": "Original second."},
+                {"start": 3.0, "end": 4.0, "text": "Original third."},
             ]
             app.session_state["transcript_sentences"] = [
-                {"start": 1.0, "end": 2.5, "text": "Edited transcript."}
+                {"start": 1.0, "end": 2.0, "text": "Edited first."},
+                {"start": 2.0, "end": 3.0, "text": "Replacement caption."},
+                {"start": 3.0, "end": 4.0, "text": "Edited third."},
             ]
             app.session_state["clip_subtitles"] = [
-                {"start": 0.0, "end": 1.5, "text": "Replacement caption."}
+                {"start": 0.0, "end": 1.0, "text": "Edited first."},
+                {"start": 1.0, "end": 2.0, "text": "Replacement caption."},
+                {"start": 2.0, "end": 3.0, "text": "Edited third."},
             ]
-            app.session_state["clip_text"] = "Replacement caption."
+            app.session_state["clip_text"] = (
+                "Edited first. Replacement caption. Edited third."
+            )
             app.run()
 
             captions = {area.label: area.value for area in app.text_area}
-            self.assertIn("Original caption.", captions["Original captions"])
-            self.assertIn("Replacement caption.", captions["Replacement captions"])
+            original_captions = captions["Original captions"]
+            replacement_captions = captions["Replacement captions"]
+            self.assertEqual(len(original_captions.splitlines()), 3)
+            self.assertEqual(len(replacement_captions.splitlines()), 3)
+            self.assertIn("Original first.", original_captions)
+            self.assertIn("Original second.", original_captions)
+            self.assertIn("Original third.", original_captions)
+            self.assertIn("Edited first.", replacement_captions)
+            self.assertIn("Replacement caption.", replacement_captions)
+            self.assertIn("Edited third.", replacement_captions)
             self.assertTrue(any(text.value == "Video" for text in app.subheader))
 
             def fake_render(_source, _start, _end, subtitle_entries, output, **kwargs):

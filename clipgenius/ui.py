@@ -606,10 +606,23 @@ def render_clip_editor() -> None:
         st.warning("Transcribe your uploaded video in Transcription Studio first.")
         return
     labels = [
-        f"{item['start']:.1f}s — {item['text'] or '[caption removed]'}"
-        for item in sentences
+        f"{index + 1}. {item['start']:.1f}s — {item['text'] or '[caption removed]'}"
+        for index, item in enumerate(sentences)
     ]
-    chosen_labels = st.multiselect("Select spoken sentences", labels)
+    sentence_selection_key = (
+        f"clip_sentence_selection_all_{st.session_state.transcript_revision}"
+    )
+    if sentence_selection_key not in st.session_state:
+        st.session_state[sentence_selection_key] = labels
+    chosen_labels = st.multiselect(
+        "Select spoken sentences",
+        labels,
+        key=sentence_selection_key,
+    )
+    st.caption(
+        "All transcript sentences are selected by default. Deselect sentences for a "
+        "shorter clip, then choose only the caption line(s) you want to replace."
+    )
     custom_text = st.text_input(
         "Or enter a phrase to locate in the transcript",
         help="A close spoken match is used; invented words cannot be cut from the source audio.",
@@ -622,7 +635,10 @@ def render_clip_editor() -> None:
             custom_text, [sentence for sentence in sentences if sentence["text"]]
         )
         if match:
-            selected.append(match)
+            if len(chosen_labels) == len(labels):
+                selected = [match]
+            else:
+                selected.append(match)
             st.caption(f"Closest spoken match: “{match['text']}”")
         else:
             st.warning("No close timestamp match. Select transcript sentences or try a shorter phrase.")
@@ -635,40 +651,70 @@ def render_clip_editor() -> None:
     if end - start > 180:
         st.error("Choose a selection no longer than 180 seconds.")
         return
-    replacement_text = st.text_area(
-        "Replace the subtitle text for this whole clip (optional)",
-        key="clip_replacement_text",
+    clip_sentence_by_label = {
+        label: sentence
+        for label, sentence in zip(labels, sentences)
+        if sentence["text"] and sentence["end"] > start and sentence["start"] < end
+    }
+    replacement_target_key = (
+        f"caption_replacement_targets_{st.session_state.transcript_revision}_"
+        f"{start:.3f}_{end:.3f}"
+    )
+    replacement_labels = st.multiselect(
+        "Select caption line(s) to replace",
+        options=list(clip_sentence_by_label),
+        key=replacement_target_key,
         help=(
-            "This changes the on-screen subtitle only. The original source audio "
-            "remains unchanged."
+            "Only these caption lines will change. Other captions in the selected clip "
+            "stay unchanged; the same replacement text is used for each selected line."
         ),
     )
-    if replacement_text.strip():
-        st.caption("The replacement will appear as a subtitle for the selected clip.")
-    if st.button("Apply selection and caption", type="primary"):
+    replacement_text = st.text_area(
+        "Replacement text for selected caption line(s) (optional)",
+        key="clip_replacement_text",
+        help=(
+            "This changes only the caption lines selected above. The original source "
+            "audio remains unchanged."
+        ),
+    )
+    if replacement_text.strip() and not replacement_labels:
+        st.info("Choose the caption line(s) to replace; all other lines will be kept.")
+    if st.button(
+        "Apply selection and caption",
+        type="primary",
+        disabled=bool(replacement_text.strip() and not replacement_labels),
+    ):
         st.session_state.clip_start = start
         st.session_state.clip_end = end
-        transcript_text = " ".join(
-            sentence["text"] for sentence in selected if sentence["text"]
+        clip_subtitles = subtitle_entries(
+            [sentence for sentence in sentences if sentence["text"]],
+            start,
+            end,
         )
-        st.session_state.clip_text = replacement_text.strip() or transcript_text
         if replacement_text.strip():
-            st.session_state.clip_subtitles = [
-                {
-                    "start": 0.0,
-                    "end": end - start,
-                    "text": replacement_text.strip(),
-                }
+            target_ranges = [
+                (
+                    max(sentence["start"], start) - start,
+                    min(sentence["end"], end) - start,
+                )
+                for label, sentence in clip_sentence_by_label.items()
+                if label in replacement_labels
             ]
-        else:
-            st.session_state.clip_subtitles = subtitle_entries(
-                [sentence for sentence in sentences if sentence["text"]],
-                start,
-                end,
-            )
+            for entry in clip_subtitles:
+                if any(
+                    abs(entry["start"] - target_start) < 0.001
+                    and abs(entry["end"] - target_end) < 0.001
+                    for target_start, target_end in target_ranges
+                ):
+                    entry["text"] = replacement_text.strip()
+        st.session_state.clip_subtitles = clip_subtitles
+        st.session_state.clip_text = " ".join(
+            entry["text"] for entry in clip_subtitles if entry["text"].strip()
+        )
         st.session_state.clip_path = None
         st.success(
-            "Selection saved. The original audio will be preserved; continue to Export Studio."
+            "Selection saved. Only chosen caption lines were replaced; all other captions "
+            "and the original audio are preserved."
         )
     if st.session_state.clip_start is not None:
         st.info(
