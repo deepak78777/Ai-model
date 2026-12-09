@@ -1,0 +1,630 @@
+import json
+import shutil
+import tempfile
+import unittest
+import weakref
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import av
+import requests
+from streamlit.testing.v1 import AppTest
+
+from clipgenius.clip_builder import validate_upload, write_srt
+from clipgenius.licensed_media import (
+    _is_reusable_license,
+    download_licensed_video,
+    probe_video_duration,
+    search_licensed_videos,
+)
+from clipgenius.metadata import generate_metadata
+from clipgenius.topics import get_topics
+from clipgenius.transcription import (
+    _run_transcription,
+    find_matching_span,
+    split_sentences,
+    subtitle_entries,
+    transcribe_video,
+)
+from clipgenius.youtube import _request, _trend_score, search_videos
+
+
+class TopicTests(unittest.TestCase):
+    @patch("clipgenius.topics.get_setting", return_value="")
+    def test_topic_generation_requires_gemini_key(self, get_setting):
+        with self.assertRaisesRegex(RuntimeError, "GEMINI_API_KEY"):
+            get_topics()
+
+    @patch("clipgenius.metadata.get_setting", return_value="")
+    def test_metadata_generation_requires_gemini_key(self, get_setting):
+        with self.assertRaisesRegex(RuntimeError, "GEMINI_API_KEY"):
+            generate_metadata("A transcript")
+
+    @patch("google.genai.Client")
+    def test_topic_generation_returns_one_hundred_live_topics(self, client_class):
+        topics = [f"Live educational topic {index}" for index in range(100)]
+        client = client_class.return_value
+        client.models.generate_content.return_value.text = json.dumps(topics)
+
+        result, source = get_topics(api_key="test-key")
+
+        self.assertEqual(result, topics)
+        self.assertEqual(source, "gemini")
+        self.assertEqual(
+            client.models.generate_content.call_args.kwargs["model"],
+            "gemini-3.5-flash-lite",
+        )
+
+    @patch("google.genai.Client")
+    def test_topic_generation_rejects_incomplete_api_results(self, client_class):
+        client_class.return_value.models.generate_content.return_value.text = json.dumps(
+            ["Only one returned topic"]
+        )
+        with self.assertRaisesRegex(RuntimeError, "instead of 100"):
+            get_topics(api_key="test-key")
+
+    @patch("google.genai.Client")
+    def test_metadata_uses_available_gemini_model(self, client_class):
+        client_class.return_value.models.generate_content.return_value.text = (
+            "A live title\nA live description."
+        )
+
+        title, description, source = generate_metadata(
+            "A transcript", api_key="test-key"
+        )
+
+        self.assertEqual((title, description, source), (
+            "A live title",
+            "A live description.",
+            "gemini",
+        ))
+        self.assertEqual(
+            client_class.return_value.models.generate_content.call_args.kwargs["model"],
+            "gemini-3.5-flash-lite",
+        )
+
+    def test_metadata_keeps_gemini_client_alive_during_request(self):
+        class FakeModels:
+            def __init__(self, client):
+                self.client = weakref.ref(client)
+
+            def generate_content(self, **_kwargs):
+                if self.client() is None:
+                    raise RuntimeError("Cannot send a request, as the client has been closed.")
+                return Mock(text="A live title\nA live description.")
+
+        class FakeClient:
+            def __init__(self, **_kwargs):
+                self.models = FakeModels(self)
+
+        with patch("google.genai.Client", new=FakeClient):
+            title, description, source = generate_metadata(
+                "A transcript", api_key="test-key"
+            )
+
+        self.assertEqual((title, description, source), (
+            "A live title",
+            "A live description.",
+            "gemini",
+        ))
+
+
+class YouTubeTests(unittest.TestCase):
+    @patch("clipgenius.youtube.get_setting", return_value="")
+    def test_video_search_requires_youtube_key(self, get_setting):
+        with self.assertRaisesRegex(RuntimeError, "YOUTUBE_API_KEY"):
+            search_videos("Python")
+
+    @patch("clipgenius.youtube._request", side_effect=requests.HTTPError("quota exceeded"))
+    def test_video_search_surfaces_api_failure_without_sample_results(self, request):
+        with self.assertRaisesRegex(RuntimeError, "quota exceeded"):
+            search_videos("Python", api_key="configured")
+
+    @patch("clipgenius.youtube._request")
+    def test_video_search_returns_live_ranked_results(self, request):
+        request.side_effect = [
+            {
+                "items": [
+                    {
+                        "id": {"videoId": "live-video"},
+                        "snippet": {"title": "Live result"},
+                    }
+                ]
+            },
+            {
+                "items": [
+                    {
+                        "id": "live-video",
+                        "snippet": {
+                            "title": "Live result",
+                            "channelTitle": "Live channel",
+                            "publishedAt": "2026-12-01T12:00:00Z",
+                            "thumbnails": {},
+                            "description": "Fetched from the API",
+                        },
+                        "statistics": {"viewCount": "1200", "likeCount": "100"},
+                    }
+                ]
+            },
+        ]
+
+        videos, source = search_videos("Python", api_key="test-key")
+
+        self.assertEqual(source, "youtube")
+        self.assertEqual(videos[0]["title"], "Live result")
+        self.assertNotIn("demo", videos[0])
+
+    @patch("clipgenius.youtube.requests.get")
+    def test_service_disabled_error_explains_how_to_enable_youtube_api(self, get):
+        response = Mock(
+            ok=False,
+            status_code=403,
+            reason="Forbidden",
+        )
+        response.json.return_value = {
+            "error": {
+                "message": "Permission denied on service.",
+                "errors": [{"reason": "accessNotConfigured"}],
+            }
+        }
+        get.return_value = response
+
+        with self.assertRaisesRegex(requests.HTTPError, "Enable YouTube Data API v3"):
+            _request("search", {})
+
+    @patch("clipgenius.youtube.requests.get")
+    def test_blocked_key_error_explains_restriction_settings(self, get):
+        response = Mock(
+            ok=False,
+            status_code=403,
+            reason="Forbidden",
+        )
+        response.json.return_value = {
+            "error": {
+                "message": "Permission denied on service.",
+                "details": [{"reason": "API_KEY_SERVICE_BLOCKED"}],
+            }
+        }
+        get.return_value = response
+
+        with self.assertRaisesRegex(
+            requests.HTTPError, "key's restrictions are blocking"
+        ):
+            _request("search", {})
+
+
+class LicensedMediaTests(unittest.TestCase):
+    def test_only_supported_reuse_licenses_are_accepted(self):
+        self.assertTrue(_is_reusable_license("Public domain"))
+        self.assertTrue(_is_reusable_license("CC BY-SA 4.0"))
+        self.assertFalse(_is_reusable_license("CC BY-NC 4.0"))
+        self.assertFalse(_is_reusable_license("CC BY-ND 4.0"))
+        self.assertFalse(_is_reusable_license("All rights reserved"))
+
+    @patch("clipgenius.licensed_media.requests.get")
+    def test_search_filters_to_small_reusable_video_files(self, get):
+        response = Mock()
+        response.json.return_value = {
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "File:Public domain lesson.webm",
+                        "imageinfo": [{
+                            "url": "https://upload.wikimedia.org/video.webm",
+                            "descriptionurl": "https://commons.wikimedia.org/wiki/File:Public_domain_lesson.webm",
+                            "mime": "video/webm",
+                            "size": 1024,
+                            "extmetadata": {
+                                "LicenseShortName": {"value": "Public domain"},
+                                "LicenseUrl": {"value": "https://creativecommons.org/publicdomain/zero/1.0/"},
+                            },
+                        }],
+                    },
+                    "2": {
+                        "title": "File:Noncommercial video.webm",
+                        "imageinfo": [{
+                            "url": "https://upload.wikimedia.org/noncommercial.webm",
+                            "mime": "video/webm",
+                            "size": 1024,
+                            "extmetadata": {"LicenseShortName": {"value": "CC BY-NC 4.0"}},
+                        }],
+                    },
+                    "3": {
+                        "title": "File:Public domain poster.jpg",
+                        "imageinfo": [{
+                            "url": "https://upload.wikimedia.org/poster.jpg",
+                            "mime": "image/jpeg",
+                            "size": 1024,
+                            "extmetadata": {"LicenseShortName": {"value": "Public domain"}},
+                        }],
+                    },
+                }
+            }
+        }
+        get.return_value = response
+        videos = search_licensed_videos("science")
+        self.assertEqual(len(videos), 1)
+        self.assertEqual(videos[0]["license"], "Public domain")
+
+    @patch("clipgenius.licensed_media.requests.get")
+    def test_search_paginates_past_unlicensed_matches(self, get):
+        first_page = Mock()
+        first_page.json.return_value = {
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "File:Restricted lesson.webm",
+                        "imageinfo": [{
+                            "url": "https://upload.wikimedia.org/restricted.webm",
+                            "mime": "video/webm",
+                            "size": 1024,
+                            "extmetadata": {
+                                "LicenseShortName": {"value": "CC BY-NC 4.0"}
+                            },
+                        }],
+                    }
+                }
+            },
+            "continue": {"continue": "||", "gsroffset": 50},
+        }
+        second_page = Mock()
+        second_page.json.return_value = {
+            "query": {
+                "pages": {
+                    "2": {
+                        "title": "File:Reusable lesson.webm",
+                        "imageinfo": [{
+                            "url": "https://upload.wikimedia.org/reusable.webm",
+                            "descriptionurl": "https://commons.wikimedia.org/wiki/File:Reusable_lesson.webm",
+                            "mime": "video/webm",
+                            "size": 2048,
+                            "extmetadata": {
+                                "LicenseShortName": {"value": "CC BY 4.0"},
+                                "LicenseUrl": {"value": "https://creativecommons.org/licenses/by/4.0/"},
+                            },
+                        }],
+                    }
+                }
+            }
+        }
+        get.side_effect = [first_page, second_page]
+
+        videos = search_licensed_videos("science", limit=1)
+
+        self.assertEqual(len(videos), 1)
+        self.assertEqual(videos[0]["title"], "Reusable lesson.webm")
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(get.call_args_list[1].kwargs["params"]["gsroffset"], 50)
+
+    @patch("clipgenius.licensed_media.requests.get")
+    def test_download_rejects_non_commons_hosts_before_request(self, get):
+        video = {
+            "license": "Public domain",
+            "download_url": "https://example.com/video.webm",
+            "file_title": "File:video.webm",
+        }
+        with self.assertRaises(ValueError):
+            download_licensed_video(video, tempfile.gettempdir())
+        get.assert_not_called()
+
+    @patch("clipgenius.licensed_media.requests.get")
+    def test_existing_complete_source_is_reused_without_network(self, get):
+        video = {
+            "license": "Public domain",
+            "download_url": "https://upload.wikimedia.org/video.webm",
+            "file_title": "File:video.webm",
+            "size": 4,
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            existing = Path(folder) / "video.webm"
+            existing.write_bytes(b"data")
+            result = download_licensed_video(video, folder)
+            self.assertEqual(result, existing)
+        get.assert_not_called()
+
+    @patch("clipgenius.licensed_media.requests.get")
+    def test_download_reports_wikimedia_rate_limit_and_retry_after(self, get):
+        response = Mock()
+        response.status_code = 429
+        response.headers = {"Retry-After": "60"}
+        response.url = "https://upload.wikimedia.org/video.webm"
+        get.return_value = response
+        video = {
+            "license": "CC BY-SA 4.0",
+            "download_url": "https://upload.wikimedia.org/video.webm",
+            "file_title": "File:video.webm",
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(RuntimeError, "Try again in about 60 seconds"):
+                download_licensed_video(video, folder)
+        get.assert_called_once()
+        response.close.assert_called_once()
+
+    @patch("clipgenius.licensed_media.time.sleep")
+    @patch("clipgenius.licensed_media.requests.get")
+    def test_download_retries_brief_rate_limit(self, get, sleep):
+        limited = Mock()
+        limited.status_code = 429
+        limited.headers = {"Retry-After": "1"}
+        allowed = Mock()
+        allowed.status_code = 200
+        allowed.url = "https://upload.wikimedia.org/video.webm"
+        allowed.headers = {"Content-Length": "4"}
+        allowed.iter_content.return_value = [b"data"]
+        get.side_effect = [limited, allowed]
+        video = {
+            "license": "Public domain",
+            "download_url": "https://upload.wikimedia.org/video.webm",
+            "file_title": "File:video.webm",
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            output = download_licensed_video(video, folder)
+            self.assertEqual(output.read_bytes(), b"data")
+        self.assertEqual(get.call_count, 2)
+        sleep.assert_called_once_with(1.0)
+
+    @patch("clipgenius.licensed_media.time.sleep")
+    @patch("clipgenius.licensed_media.requests.get")
+    def test_timed_out_download_resumes_from_partial_file(self, get, sleep):
+        first = Mock()
+        first.status_code = 200
+        first.url = "https://upload.wikimedia.org/video.webm"
+        first.headers = {"Content-Length": "8"}
+
+        def partial_chunks(chunk_size):
+            yield b"1234"
+            raise requests.ReadTimeout("connection stalled")
+
+        first.iter_content.side_effect = partial_chunks
+        second = Mock()
+        second.status_code = 206
+        second.url = "https://upload.wikimedia.org/video.webm"
+        second.headers = {
+            "Content-Length": "4",
+            "Content-Range": "bytes 4-7/8",
+        }
+        second.iter_content.return_value = iter([b"5678"])
+        get.side_effect = [first, second]
+        video = {
+            "license": "Public domain",
+            "download_url": "https://upload.wikimedia.org/video.webm",
+            "file_title": "File:video.webm",
+            "size": 8,
+        }
+        progress = []
+        with tempfile.TemporaryDirectory() as folder:
+            output = download_licensed_video(
+                video, folder, progress_callback=lambda done, total: progress.append((done, total))
+            )
+            self.assertEqual(output.read_bytes(), b"12345678")
+        self.assertIn("Range", get.call_args_list[1].kwargs["headers"])
+        self.assertEqual(get.call_args_list[1].kwargs["headers"]["Range"], "bytes=4-")
+        self.assertTrue(progress)
+        first.close.assert_called_once()
+        second.close.assert_called_once()
+        sleep.assert_called_once_with(1)
+
+    @patch("clipgenius.licensed_media.subprocess.run")
+    @patch("clipgenius.licensed_media.get_ffmpeg_path")
+    @patch("clipgenius.licensed_media.Path.is_file", return_value=True)
+    def test_video_duration_is_probed_without_downloading(
+        self, is_file, get_ffmpeg, run
+    ):
+        get_ffmpeg.return_value = r"C:\ffmpeg\bin\ffmpeg.exe"
+        run.return_value = Mock(returncode=0, stdout="61.421\n", stderr="")
+        duration = probe_video_duration(
+            {"download_url": "https://upload.wikimedia.org/video.webm"}
+        )
+        self.assertAlmostEqual(duration, 61.421)
+        command = run.call_args.args[0]
+        self.assertEqual(command[0], r"C:\ffmpeg\bin\ffprobe.exe")
+        self.assertIn("https://upload.wikimedia.org/video.webm", command)
+
+    @patch("clipgenius.licensed_media.subprocess.run")
+    @patch("clipgenius.licensed_media.get_ffmpeg_path")
+    @patch("clipgenius.licensed_media.Path.is_file", return_value=True)
+    def test_video_duration_tls_failure_is_actionable(
+        self, is_file, get_ffmpeg, run
+    ):
+        get_ffmpeg.return_value = r"C:\ffmpeg\bin\ffmpeg.exe"
+        run.return_value = Mock(
+            returncode=1,
+            stdout="",
+            stderr="[tls] IO error: Error number -138 occurred",
+        )
+        with self.assertRaisesRegex(
+            RuntimeError, "continue without the length check"
+        ):
+            probe_video_duration(
+                {"download_url": "https://upload.wikimedia.org/video.webm"}
+            )
+
+
+class TranscriptionTests(unittest.TestCase):
+    @patch("clipgenius.transcription._load_model")
+    def test_quick_preview_retries_without_vad_when_no_speech_is_found(self, load_model):
+        segment = Mock(start=0.0, end=1.5, text=" Quiet speech found.")
+        model = load_model.return_value
+        model.transcribe.side_effect = [
+            (iter(()), Mock()),
+            (iter([segment]), Mock()),
+        ]
+
+        transcript = _run_transcription(
+            "preview.wav", "tiny", retry_without_vad=True
+        )
+
+        self.assertEqual(transcript[0]["text"], "Quiet speech found.")
+        self.assertEqual(model.transcribe.call_count, 2)
+        self.assertTrue(model.transcribe.call_args_list[0].kwargs["vad_filter"])
+        self.assertFalse(model.transcribe.call_args_list[1].kwargs["vad_filter"])
+
+    @patch("clipgenius.transcription._load_model")
+    @patch("clipgenius.transcription.get_ffmpeg_path", return_value="ffmpeg")
+    @patch("clipgenius.transcription.subprocess.run")
+    def test_quick_preview_extracts_only_requested_audio(
+        self, run, get_ffmpeg, load_model
+    ):
+        with tempfile.TemporaryDirectory() as folder:
+            video = Path(folder) / "source.mp4"
+            video.write_bytes(b"video")
+
+            def create_preview(command, **_kwargs):
+                Path(command[-1]).write_bytes(b"wav")
+                return Mock(returncode=0, stderr="")
+
+            run.side_effect = create_preview
+            segment = Mock(start=0.0, end=1.0, text=" Quick test.")
+            model = Mock()
+            model.transcribe.return_value = ([segment], Mock())
+            load_model.return_value = model
+            transcript = transcribe_video(video, "tiny", max_duration_seconds=15)
+
+        self.assertIn("-t", run.call_args.args[0])
+        self.assertIn("15.000", run.call_args.args[0])
+        model.transcribe.assert_called_once()
+        self.assertEqual(transcript[0]["text"], "Quick test.")
+
+    @patch("faster_whisper.WhisperModel")
+    def test_cached_model_is_reused_between_transcriptions(self, model_class):
+        from clipgenius.transcription import _load_model
+
+        _load_model.cache_clear()
+        try:
+            first = _load_model("tiny")
+            second = _load_model("tiny")
+            self.assertIs(first, second)
+            model_class.assert_called_once()
+        finally:
+            _load_model.cache_clear()
+
+    def test_pyav_accepts_faster_whisper_decode_option(self):
+        missing_file = Path(tempfile.gettempdir()) / "clipgenius-missing-media-file.mp4"
+        with self.assertRaises(FileNotFoundError):
+            av.open(str(missing_file), metadata_errors="ignore")
+
+    def test_sentences_get_proportional_timestamps_and_match(self):
+        sentences = split_sentences(
+            [{"start": 2.0, "end": 6.0, "text": "Python is useful. It automates work."}]
+        )
+        self.assertEqual(len(sentences), 2)
+        self.assertAlmostEqual(sentences[0]["start"], 2.0)
+        self.assertAlmostEqual(sentences[-1]["end"], 6.0)
+        self.assertEqual(find_matching_span("It automates work", sentences)["text"], "It automates work.")
+        self.assertIsNone(find_matching_span("unrelated sentence", sentences))
+
+    def test_subtitles_are_relative_to_clip_start(self):
+        entries = subtitle_entries(
+            [{"start": 8.0, "end": 10.0, "text": "A spoken sentence."}], 9.0, 12.0
+        )
+        self.assertEqual(entries[0]["start"], 0.0)
+        self.assertEqual(entries[0]["end"], 1.0)
+
+
+class ClipTests(unittest.TestCase):
+    def test_upload_validation_and_subtitle_creation(self):
+        self.assertEqual(validate_upload("my video.MP4", 10), "my_video.MP4")
+        with self.assertRaises(ValueError):
+            validate_upload("notes.txt", 10)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "clip.srt"
+            write_srt([{"start": 0, "end": 1.5, "text": "Hello"}], path)
+            self.assertIn("00:00:00,000 --> 00:00:01,500", path.read_text(encoding="utf-8"))
+
+    def test_trend_score_is_finite(self):
+        self.assertGreater(_trend_score(1000, 25, "2025-01-01T00:00:00Z"), 0)
+
+
+class CleanupTests(unittest.TestCase):
+    def test_previous_demo_results_are_removed_from_session(self):
+        app = AppTest.from_file(
+            str(Path(__file__).resolve().parents[1] / "app.py"),
+            default_timeout=30,
+        )
+        app.session_state["topics"] = ["Old sample topic"]
+        app.session_state["topic_source"] = "demo"
+        app.session_state["videos"] = [{"demo": True, "title": "Old sample video"}]
+        app.session_state["video_source"] = "demo"
+
+        app.run()
+
+        self.assertEqual(app.session_state["topics"], [])
+        self.assertIsNone(app.session_state["topic_source"])
+        self.assertEqual(app.session_state["videos"], [])
+        self.assertIsNone(app.session_state["video_source"])
+        self.assertFalse(app.exception)
+
+    def test_locked_temp_media_shows_warning_without_resetting_session(self):
+        root = Path(tempfile.gettempdir()) / "clipgenius"
+        root.mkdir(parents=True, exist_ok=True)
+        workdir = Path(tempfile.mkdtemp(prefix="cleanup-test-", dir=root))
+        app = AppTest.from_file(
+            str(Path(__file__).resolve().parents[1] / "app.py"),
+            default_timeout=30,
+        )
+        app.session_state["workdir"] = str(workdir)
+        app.session_state["cleanup_probe"] = "preserved"
+        try:
+            with patch(
+                "clipgenius.ui.shutil.rmtree",
+                side_effect=PermissionError("file is in use"),
+            ) as remove:
+                app.run()
+                app.sidebar.button[0].click().run()
+            self.assertEqual(remove.call_count, 3)
+            self.assertEqual(app.session_state["cleanup_probe"], "preserved")
+            self.assertTrue(app.sidebar.warning)
+            self.assertFalse(app.exception)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+
+class VideoExplorerUiTests(unittest.TestCase):
+    def test_empty_licensed_search_is_disabled_and_uses_main_topic(self):
+        page = Path(__file__).resolve().parents[1] / "pages" / "02_Video_Explorer.py"
+        app = AppTest.from_file(str(page), default_timeout=30).run()
+        search_button = next(
+            button for button in app.button
+            if button.label == "Find open-licensed videos"
+        )
+        self.assertTrue(search_button.disabled)
+
+        app.text_input[0].set_value("science").run()
+        search_button = next(
+            button for button in app.button
+            if button.label == "Find open-licensed videos"
+        )
+        self.assertFalse(search_button.disabled)
+        with patch("clipgenius.ui.search_licensed_videos", return_value=[]) as search:
+            search_button.click().run()
+
+        search.assert_called_once_with("science")
+        self.assertFalse(app.exception)
+
+
+class TranscriptionUiTests(unittest.TestCase):
+    def test_empty_transcript_shows_no_speech_message_not_success(self):
+        page = Path(__file__).resolve().parents[1] / "pages" / "03_Transcription_Studio.py"
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "silent.mp4"
+            source.write_bytes(b"placeholder")
+            app = AppTest.from_file(str(page), default_timeout=30)
+            app.session_state["source_video"] = str(source)
+            app.run()
+            transcribe_button = next(
+                button for button in app.button if button.label == "Transcribe video"
+            )
+            with patch("clipgenius.ui.transcribe_video", return_value=[]):
+                transcribe_button.click().run()
+
+        self.assertTrue(
+            any("No speech was detected" in warning.value for warning in app.warning)
+        )
+        self.assertFalse(
+            any("Transcribed 0" in item.value for item in app.success)
+        )
+        self.assertFalse(app.exception)
+
+
+if __name__ == "__main__":
+    unittest.main()
