@@ -10,7 +10,8 @@ be played in-app but are not downloaded.
 - Generates 100 educational topic ideas with Gemini when requested.
 - Searches YouTube's Data API for educational videos and ranks live results with a
   transparent heuristic based on popularity, engagement, and recency.
-- Embeds live YouTube results for playback inside the Video Explorer page.
+- Shows every live YouTube result with its own play action and embeds the chosen result
+  inside the Video Explorer page.
 - Searches Wikimedia Commons for reusable public-domain / CC BY / CC BY-SA video files,
   verifies the license metadata, previews them, and downloads them directly for processing.
 - Uploads local MP4, MOV, MKV, WEBM, or M4V files (maximum 500 MB).
@@ -89,10 +90,11 @@ Open the local URL printed by Streamlit, usually `http://localhost:8501`.
 python -m unittest discover -s tests -v
 ```
 
-The unit tests cover live API result handling, topic-count validation, sentence timing
-and matching, subtitle timing, upload validation, SRT formatting, and the trend-score
-helper. Rendering a real video additionally requires FFmpeg and an authorized sample
-video.
+The unit tests cover live API result handling, per-result YouTube playback controls,
+editable transcript and replacement-caption behavior, topic-count validation, sentence
+timing and matching, subtitle timing, upload validation, SRT formatting, and the
+trend-score helper. Rendering a real video additionally requires FFmpeg and an
+authorized sample video.
 
 ## API configuration
 
@@ -110,6 +112,8 @@ video processing do not require these API keys.
 
 If Gemini is unset or unavailable, the app displays an actionable error instead of
 showing generated-looking sample content. Errors are logged without logging the key.
+Topic generation retries temporary Gemini 503 overload responses up to three times
+with a short backoff; if the service remains unavailable, wait briefly and try again.
 
 ### YouTube Data API (optional)
 
@@ -135,7 +139,8 @@ restrictions while testing. Restrict the key by API to YouTube Data API v3.
 The Video Explorer also searches Wikimedia Commons without an API key. It uses
 Commons' file metadata to find video files labelled **Public domain**, **CC0**,
 **CC BY**, or **CC BY-SA**, filters out unsupported licenses and files over 250 MB,
-and shows the file's source page and license. Select **Use this licensed video** to
+and shows the file's source page and license. If an exact topic returns no videos,
+ClipGenius can retry with Wikimedia's spelling suggestion. Select **Use this licensed video** to
 download it for Faster-Whisper transcription and clip rendering. The Export Studio
 provides a source-attribution text file; retain it and comply with the applicable
 license, including ShareAlike terms where required.
@@ -179,13 +184,19 @@ empty placeholders.
    8 seconds on the first preview run and 3 seconds on the next. Actual time varies by
    computer; the initial model download can take longer. Choose **Full video** when you need
    a complete transcript; long videos take longer to process.
-4. Review the editable transcript and its timestamped sentence list.
-5. In **Clip Editor**, select one or more spoken sentences, or enter a phrase that
+4. In **Video Explorer**, use **Play this video** on any result to open its embedded
+   YouTube player; playback remains in YouTube and does not make the video editable.
+5. Review the source video and timestamped transcript side by side in **Transcription Studio**.
+   Edit any sentence's **Caption text** directly; those edits update subtitles only and
+   keep the original speech/audio unchanged.
+6. In **Clip Editor**, select one or more spoken sentences, or enter a phrase that
    closely matches the spoken transcript. The match maps to the closest spoken
-   sentence; invented text cannot be cut from source audio.
-6. In **Export Studio**, optionally generate metadata, then render and download the
-   subtitled vertical MP4.
-7. Use **Clear session media and reset** when finished to remove this session's
+   sentence; invented text cannot be cut from source audio. Optionally enter replacement
+   subtitle text to replace the captions for the selected clip while keeping its source
+   audio.
+7. In **Export Studio**, optionally generate metadata, enable the title overlay and
+   subtle video fade effects as desired, then render and download the vertical MP4.
+8. Use **Clear session media and reset** when finished to remove this session's
    temporary source and render files.
 
 The YouTube embedded player may show captions using its own CC control when available.
@@ -194,7 +205,8 @@ Commons-licensed video or authorized local upload, not from arbitrary YouTube re
 
 Whisper sentence boundaries inside a model segment receive proportional timestamps,
 so those intra-segment boundaries are approximate. Subtitles are made from the
-transcribed speech; editing transcript text does not alter source audio.
+transcribed speech or your replacement caption; neither editing transcript text nor
+replacing a caption alters source audio.
 
 If transcription raises `TypeError: open() got an unexpected keyword argument
 'metadata_errors'`, update the environment from the project directory and restart

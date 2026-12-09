@@ -51,14 +51,19 @@ def _is_reusable_license(name: str) -> bool:
     return bool(re.match(r"cc[- ]by(?:[- ]sa)?(?=\s|$|\d)", normalized))
 
 
-def search_licensed_videos(topic: str, limit: int = 8) -> list[dict[str, Any]]:
-    """Find Commons video files with public-domain or reusable CC BY/CC BY-SA licenses."""
-    query = topic.strip()
-    if not query:
-        raise ValueError("Enter a topic to search for reusable videos.")
-    if len(query) > 160:
-        raise ValueError("Search topic must be 160 characters or fewer.")
-    result_limit = max(1, min(int(limit), 15))
+def _is_video_media(image: dict[str, Any]) -> bool:
+    mime = str(image.get("mime", "")).lower()
+    if mime.startswith("video/"):
+        return True
+    if mime not in {"application/ogg", "application/x-ogg"}:
+        return False
+    try:
+        return int(image.get("width", 0)) > 0 and int(image.get("height", 0)) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _search_commons_videos(query: str, result_limit: int) -> list[dict[str, Any]]:
     search_params: dict[str, Any] = {
         "action": "query",
         "format": "json",
@@ -73,7 +78,7 @@ def search_licensed_videos(topic: str, limit: int = 8) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     seen_titles: set[str] = set()
     continuation: dict[str, Any] = {}
-    for _page_number in range(3):
+    for _ in range(3):
         response = requests.get(
             COMMONS_API,
             params={**search_params, **continuation},
@@ -92,7 +97,7 @@ def search_licensed_videos(topic: str, limit: int = 8) -> list[dict[str, Any]]:
             if not images:
                 continue
             image = images[0]
-            if not str(image.get("mime", "")).startswith("video/"):
+            if not _is_video_media(image):
                 continue
             size = int(image.get("size", 0))
             if size <= 0 or size > MAX_DOWNLOAD_BYTES:
@@ -130,6 +135,63 @@ def search_licensed_videos(topic: str, limit: int = 8) -> list[dict[str, Any]]:
         if not isinstance(next_page, dict):
             break
         continuation = next_page
+    return results
+
+
+def _suggest_commons_query(query: str) -> str | None:
+    response = requests.get(
+        COMMONS_API,
+        params={
+            "action": "query",
+            "format": "json",
+            "list": "search",
+            "srsearch": query,
+            "srnamespace": 6,
+            "srlimit": 1,
+        },
+        headers={"User-Agent": USER_AGENT},
+        timeout=20,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    query_data = payload.get("query", {})
+    if not isinstance(query_data, dict):
+        return None
+    searchinfo = query_data.get("searchinfo", {})
+    if not isinstance(searchinfo, dict):
+        return None
+    suggestion = searchinfo.get("suggestion")
+    if not isinstance(suggestion, str):
+        return None
+    suggestion = " ".join(suggestion.split())
+    if (
+        not suggestion
+        or len(suggestion) > 160
+        or suggestion.casefold() == query.casefold()
+    ):
+        return None
+    return suggestion
+
+
+def search_licensed_videos(topic: str, limit: int = 8) -> list[dict[str, Any]]:
+    """Find reusable Commons videos, retrying once with Commons' spelling suggestion."""
+    query = topic.strip()
+    if not query:
+        raise ValueError("Enter a topic to search for reusable videos.")
+    if len(query) > 160:
+        raise ValueError("Search topic must be 160 characters or fewer.")
+    result_limit = max(1, min(int(limit), 15))
+    results = _search_commons_videos(query, result_limit)
+    if results:
+        return results
+
+    suggested_query = _suggest_commons_query(query)
+    if not suggested_query:
+        return []
+    logger.info("Commons suggested a spelling correction for the search topic")
+    results = _search_commons_videos(suggested_query, result_limit)
+    for result in results:
+        result["search_query"] = suggested_query
     return results
 
 

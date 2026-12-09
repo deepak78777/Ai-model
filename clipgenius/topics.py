@@ -3,11 +3,13 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from typing import Any
 
 from .config import get_setting
 
 logger = logging.getLogger(__name__)
+MAX_GENERATION_ATTEMPTS = 3
 
 
 def get_topics(api_key: str | None = None) -> tuple[list[str], str]:
@@ -20,18 +22,40 @@ def get_topics(api_key: str | None = None) -> tuple[list[str], str]:
 
     try:
         from google import genai
+        from google.genai import errors
 
         client = genai.Client(api_key=key)
-        response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=(
-                "Create exactly 100 distinct, timely educational video topic ideas "
-                "across science, technology, health, finance, history, and practical "
-                "skills. Focus on current public-interest subjects, but do not invent "
-                "trend statistics or claim real-time ranking. Return only a JSON array "
-                "of 100 short strings. No markdown."
-            ),
+        prompt = (
+            "Create exactly 100 distinct, timely educational video topic ideas "
+            "across science, technology, health, finance, history, and practical "
+            "skills. Focus on current public-interest subjects, but do not invent "
+            "trend statistics or claim real-time ranking. Return only a JSON array "
+            "of 100 short strings. No markdown."
         )
+        for attempt in range(MAX_GENERATION_ATTEMPTS):
+            try:
+                response = client.models.generate_content(
+                    model="gemini-3.5-flash-lite",
+                    contents=prompt,
+                )
+                break
+            except errors.APIError as exc:
+                if exc.code != 503 and exc.status != "UNAVAILABLE":
+                    raise
+                if attempt == MAX_GENERATION_ATTEMPTS - 1:
+                    raise RuntimeError(
+                        "Gemini is still temporarily unavailable after several retries. "
+                        "Wait briefly, then try generating topics again."
+                    ) from exc
+                delay = 2**attempt
+                logger.info(
+                    "Gemini is temporarily unavailable; retrying in %s seconds "
+                    "(attempt %s/%s)",
+                    delay,
+                    attempt + 1,
+                    MAX_GENERATION_ATTEMPTS,
+                )
+                time.sleep(delay)
         text = response.text or ""
         match = re.search(r"\[[\s\S]*\]", text)
         if not match:

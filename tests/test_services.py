@@ -4,7 +4,7 @@ import tempfile
 import unittest
 import weakref
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import av
 import requests
@@ -54,6 +54,63 @@ class TopicTests(unittest.TestCase):
             client.models.generate_content.call_args.kwargs["model"],
             "gemini-3.5-flash-lite",
         )
+
+    @patch("clipgenius.topics.time.sleep")
+    @patch("google.genai.Client")
+    def test_topic_generation_retries_temporary_gemini_unavailable(
+        self, client_class, sleep
+    ):
+        from google.genai import errors
+
+        topics = [f"Live educational topic {index}" for index in range(100)]
+        client = client_class.return_value
+        unavailable = errors.APIError(
+            503,
+            {
+                "error": {
+                    "code": 503,
+                    "status": "UNAVAILABLE",
+                    "message": "Service is temporarily busy.",
+                }
+            },
+        )
+        client.models.generate_content.side_effect = [
+            unavailable,
+            unavailable,
+            Mock(text=json.dumps(topics)),
+        ]
+
+        result, source = get_topics(api_key="test-key")
+
+        self.assertEqual(result, topics)
+        self.assertEqual(source, "gemini")
+        self.assertEqual(client.models.generate_content.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [call(1), call(2)])
+
+    @patch("clipgenius.topics.time.sleep")
+    @patch("google.genai.Client")
+    def test_topic_generation_reports_outage_after_retry_limit(
+        self, client_class, sleep
+    ):
+        from google.genai import errors
+
+        unavailable = errors.APIError(
+            503,
+            {"error": {"code": 503, "status": "UNAVAILABLE"}},
+        )
+        client_class.return_value.models.generate_content.side_effect = [
+            unavailable,
+            unavailable,
+            unavailable,
+        ]
+
+        with self.assertRaisesRegex(RuntimeError, "temporarily unavailable"):
+            get_topics(api_key="test-key")
+
+        self.assertEqual(
+            client_class.return_value.models.generate_content.call_count, 3
+        )
+        self.assertEqual(sleep.call_args_list, [call(1), call(2)])
 
     @patch("google.genai.Client")
     def test_topic_generation_rejects_incomplete_api_results(self, client_class):
@@ -245,6 +302,92 @@ class LicensedMediaTests(unittest.TestCase):
         videos = search_licensed_videos("science")
         self.assertEqual(len(videos), 1)
         self.assertEqual(videos[0]["license"], "Public domain")
+
+    @patch("clipgenius.licensed_media.requests.get")
+    def test_search_accepts_video_ogg_but_skips_audio_only_ogg(self, get):
+        response = Mock()
+        reusable_metadata = {
+            "LicenseShortName": {"value": "CC BY-SA 4.0"},
+            "LicenseUrl": {"value": "https://creativecommons.org/licenses/by-sa/4.0/"},
+        }
+        response.json.return_value = {
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "File:Bangalore traffic.ogg",
+                        "imageinfo": [{
+                            "url": "https://upload.wikimedia.org/Bangalore_traffic.ogg",
+                            "descriptionurl": "https://commons.wikimedia.org/wiki/File:Bangalore_traffic.ogg",
+                            "mime": "application/ogg",
+                            "width": 1920,
+                            "height": 1080,
+                            "size": 1024,
+                            "extmetadata": reusable_metadata,
+                        }],
+                    },
+                    "2": {
+                        "title": "File:Bangalore audio.ogg",
+                        "imageinfo": [{
+                            "url": "https://upload.wikimedia.org/Bangalore_audio.ogg",
+                            "mime": "application/ogg",
+                            "size": 1024,
+                            "extmetadata": reusable_metadata,
+                        }],
+                    },
+                }
+            }
+        }
+        get.return_value = response
+
+        videos = search_licensed_videos("Bangalore")
+
+        self.assertEqual([video["title"] for video in videos], ["Bangalore traffic.ogg"])
+
+    @patch("clipgenius.licensed_media.requests.get")
+    def test_search_retries_with_commons_spelling_suggestion(self, get):
+        initial_search = Mock()
+        initial_search.json.return_value = {"query": {"pages": {}}}
+        spelling_suggestion = Mock()
+        spelling_suggestion.json.return_value = {
+            "query": {"searchinfo": {"suggestion": "about hyderabad"}}
+        }
+        corrected_search = Mock()
+        corrected_search.json.return_value = {
+            "query": {
+                "pages": {
+                    "1": {
+                        "title": "File:Hyderabad, India.webm",
+                        "imageinfo": [{
+                            "url": "https://upload.wikimedia.org/Hyderabad_India.webm",
+                            "descriptionurl": "https://commons.wikimedia.org/wiki/File:Hyderabad_India.webm",
+                            "mime": "video/webm",
+                            "size": 1024,
+                            "extmetadata": {
+                                "LicenseShortName": {"value": "CC BY-SA 4.0"},
+                                "LicenseUrl": {
+                                    "value": "https://creativecommons.org/licenses/by-sa/4.0/"
+                                },
+                            },
+                        }],
+                    }
+                }
+            }
+        }
+        get.side_effect = [initial_search, spelling_suggestion, corrected_search]
+
+        videos = search_licensed_videos("about hyderbad")
+
+        self.assertEqual([video["title"] for video in videos], ["Hyderabad, India.webm"])
+        self.assertEqual(videos[0]["search_query"], "about hyderabad")
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(
+            get.call_args_list[0].kwargs["params"]["gsrsearch"],
+            "about hyderbad filetype:video",
+        )
+        self.assertEqual(
+            get.call_args_list[2].kwargs["params"]["gsrsearch"],
+            "about hyderabad filetype:video",
+        )
 
     @patch("clipgenius.licensed_media.requests.get")
     def test_search_paginates_past_unlicensed_matches(self, get):
@@ -531,6 +674,43 @@ class ClipTests(unittest.TestCase):
             write_srt([{"start": 0, "end": 1.5, "text": "Hello"}], path)
             self.assertIn("00:00:00,000 --> 00:00:01,500", path.read_text(encoding="utf-8"))
 
+    def test_vertical_render_adds_title_and_video_fades_without_removing_audio(self):
+        from clipgenius.clip_builder import create_vertical_clip
+
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source.mp4"
+            output = Path(folder) / "output.mp4"
+            source.write_bytes(b"source")
+
+            def fake_run(command, **_kwargs):
+                Path(command[-1]).write_bytes(b"rendered")
+                return Mock(returncode=0, stderr="")
+
+            with (
+                patch("clipgenius.clip_builder.get_ffmpeg_path", return_value="ffmpeg"),
+                patch("clipgenius.clip_builder.subprocess.run", side_effect=fake_run) as run,
+            ):
+                result = create_vertical_clip(
+                    source,
+                    2.0,
+                    5.0,
+                    [{"start": 0.0, "end": 3.0, "text": "Caption"}],
+                    output,
+                    title="Lesson {1}",
+                    fade=True,
+                )
+
+            command = run.call_args.args[0]
+            filter_graph = command[command.index("-vf") + 1]
+            self.assertEqual(result, output)
+            self.assertIn("fade=t=in", filter_graph)
+            self.assertIn("fade=t=out", filter_graph)
+            self.assertIn("subtitles=", filter_graph)
+            self.assertIn("0:a?", command)
+            subtitle_text = output.with_suffix(".srt").read_text(encoding="utf-8")
+            self.assertIn(r"{\an8}{\b1}Lesson (1)", subtitle_text)
+            self.assertIn("Caption", subtitle_text)
+
     def test_trend_score_is_finite(self):
         self.assertGreater(_trend_score(1000, 25, "2025-01-01T00:00:00Z"), 0)
 
@@ -580,6 +760,38 @@ class CleanupTests(unittest.TestCase):
 
 
 class VideoExplorerUiTests(unittest.TestCase):
+    def test_every_youtube_result_has_its_own_player_action(self):
+        page = Path(__file__).resolve().parents[1] / "pages" / "02_Video_Explorer.py"
+        app = AppTest.from_file(str(page), default_timeout=30).run()
+        app.text_input[0].set_value("Bangalore").run()
+        video = {
+            "videoId": "science-video",
+            "title": "Science lesson",
+            "channel": "Learning channel",
+            "viewCount": 1200,
+            "score": 8.5,
+            "thumbnail": "",
+            "url": "https://www.youtube.com/watch?v=science-video",
+        }
+        with patch(
+            "clipgenius.ui.search_videos", return_value=([video], "youtube")
+        ):
+            next(button for button in app.button if button.label == "Find videos").click().run()
+
+        self.assertTrue(
+            any(button.label == "Play this video" for button in app.button)
+        )
+        self.assertFalse(
+            any(selectbox.label == "Choose a video to play here" for selectbox in app.selectbox)
+        )
+        next(button for button in app.button if button.label == "Play this video").click().run()
+
+        self.assertEqual(app.session_state["selected_video"], "science-video")
+        self.assertTrue(
+            any("Now playing: Science lesson" in heading.value for heading in app.subheader)
+        )
+        self.assertFalse(app.exception)
+
     def test_empty_licensed_search_is_disabled_and_uses_main_topic(self):
         page = Path(__file__).resolve().parents[1] / "pages" / "02_Video_Explorer.py"
         app = AppTest.from_file(str(page), default_timeout=30).run()
@@ -589,7 +801,7 @@ class VideoExplorerUiTests(unittest.TestCase):
         )
         self.assertTrue(search_button.disabled)
 
-        app.text_input[0].set_value("science").run()
+        app.text_input[0].set_value("Bangalore").run()
         search_button = next(
             button for button in app.button
             if button.label == "Find open-licensed videos"
@@ -598,11 +810,67 @@ class VideoExplorerUiTests(unittest.TestCase):
         with patch("clipgenius.ui.search_licensed_videos", return_value=[]) as search:
             search_button.click().run()
 
-        search.assert_called_once_with("science")
+        search.assert_called_once_with("Bangalore")
         self.assertFalse(app.exception)
 
 
 class TranscriptionUiTests(unittest.TestCase):
+    def test_editing_transcript_updates_caption_and_clears_stale_clip(self):
+        page = Path(__file__).resolve().parents[1] / "pages" / "03_Transcription_Studio.py"
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source.mp4"
+            source.write_bytes(b"placeholder")
+            app = AppTest.from_file(str(page), default_timeout=30)
+            app.session_state["source_video"] = str(source)
+            app.session_state["transcript_sentences"] = [
+                {"start": 1.0, "end": 2.0, "text": "Original words."}
+            ]
+            app.session_state["clip_start"] = 1.0
+            app.session_state["clip_end"] = 2.0
+            app.run()
+
+            app.session_state["transcript_editor_0"] = {
+                "edited_rows": {"0": {"Caption text": "Replacement caption."}},
+                "added_rows": [],
+                "deleted_rows": [],
+            }
+            app.run()
+
+        self.assertEqual(
+            app.session_state["transcript_sentences"][0]["text"],
+            "Replacement caption.",
+        )
+        self.assertIsNone(app.session_state["clip_start"])
+        self.assertFalse(app.exception)
+
+    def test_clip_editor_replaces_subtitle_and_preserves_selection_timing(self):
+        page = Path(__file__).resolve().parents[1] / "pages" / "04_Clip_Editor.py"
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source.mp4"
+            source.write_bytes(b"placeholder")
+            app = AppTest.from_file(str(page), default_timeout=30)
+            app.session_state["source_video"] = str(source)
+            app.session_state["transcript_sentences"] = [
+                {"start": 1.0, "end": 2.5, "text": "Spoken sentence."}
+            ]
+            app.run()
+
+            app.multiselect[0].select(app.multiselect[0].options[0]).run()
+            app.text_area[0].set_value("Replacement words").run()
+            next(
+                button for button in app.button
+                if button.label == "Apply selection and caption"
+            ).click().run()
+
+        self.assertEqual(app.session_state["clip_start"], 1.0)
+        self.assertEqual(app.session_state["clip_end"], 2.5)
+        self.assertEqual(app.session_state["clip_text"], "Replacement words")
+        self.assertEqual(
+            app.session_state["clip_subtitles"],
+            [{"start": 0.0, "end": 1.5, "text": "Replacement words"}],
+        )
+        self.assertFalse(app.exception)
+
     def test_empty_transcript_shows_no_speech_message_not_success(self):
         page = Path(__file__).resolve().parents[1] / "pages" / "03_Transcription_Studio.py"
         with tempfile.TemporaryDirectory() as folder:

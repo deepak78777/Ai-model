@@ -46,6 +46,8 @@ def create_vertical_clip(
     output_path: str | Path,
     width: int = 1080,
     height: int = 1920,
+    title: str = "",
+    fade: bool = False,
 ) -> Path:
     """Trim an authorized local video, crop to 9:16, and burn synchronized subtitles."""
     ffmpeg = get_ffmpeg_path()
@@ -61,17 +63,43 @@ def create_vertical_clip(
         raise FileNotFoundError(f"Uploaded source video was not found: {source.name}")
     output.parent.mkdir(parents=True, exist_ok=True)
     subtitle_path = output.with_suffix(".srt")
-    write_srt(subtitle_entries, subtitle_path)
+    entries = list(subtitle_entries)
+    clean_title = " ".join(title.replace("{", "(").replace("}", ")").split())
+    if clean_title:
+        entries.insert(
+            0,
+            {
+                "start": 0.0,
+                "end": min(duration, 3.0),
+                "text": "{\\an8}{\\b1}" + clean_title,
+            },
+        )
+    write_srt(entries, subtitle_path)
 
     subtitle_filter_path = subtitle_path.resolve().as_posix().replace(":", r"\:")
-    filter_graph = (
-        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{height},setsar=1,"
-        f"subtitles='{subtitle_filter_path}':"
-        "force_style='FontName=Arial,FontSize=22,PrimaryColour=&H00FFFFFF,"
-        "OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,"
-        "Alignment=2,MarginV=100'"
+    filters = []
+    if fade:
+        fade_duration = min(0.35, duration / 2)
+        filters.extend(
+            [
+                f"fade=t=in:st=0:d={fade_duration:.3f}",
+                f"fade=t=out:st={duration - fade_duration:.3f}:d={fade_duration:.3f}",
+            ]
+        )
+    filters.extend(
+        [
+            f"scale={width}:{height}:force_original_aspect_ratio=increase",
+            f"crop={width}:{height}",
+            "setsar=1",
+            (
+                f"subtitles='{subtitle_filter_path}':"
+                "force_style='FontName=Arial,FontSize=22,PrimaryColour=&H00FFFFFF,"
+                "OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,"
+                "Alignment=2,MarginV=100'"
+            ),
+        ]
     )
+    filter_graph = ",".join(filters)
     command = [
         ffmpeg,
         "-hide_banner",

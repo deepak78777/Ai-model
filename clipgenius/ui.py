@@ -50,13 +50,17 @@ def _init_state() -> None:
         "source_attribution": None,
         "transcript_segments": [],
         "transcript_sentences": [],
-        "edited_transcript": "",
+        "transcript_revision": 0,
         "clip_path": None,
         "clip_start": None,
         "clip_end": None,
         "clip_text": "",
+        "clip_subtitles": [],
+        "clip_replacement_text": "",
         "clip_title": "",
         "clip_description": "",
+        "clip_show_title": True,
+        "clip_fade": True,
         "workdir": None,
     }
     for key, value in defaults.items():
@@ -131,9 +135,14 @@ def _use_licensed_video(selected_media: dict[str, Any]) -> None:
         }
         st.session_state.transcript_segments = []
         st.session_state.transcript_sentences = []
+        st.session_state.transcript_revision += 1
         st.session_state.clip_start = None
         st.session_state.clip_end = None
         st.session_state.clip_path = None
+        st.session_state.clip_subtitles = []
+        st.session_state.clip_replacement_text = ""
+        st.session_state.clip_title = ""
+        st.session_state.clip_description = ""
         st.success(f"Ready to transcribe: {source.name}")
     except RuntimeError as exc:
         logger.warning("Licensed source download failed: %s", exc)
@@ -255,7 +264,7 @@ def render_video_explorer() -> None:
         st.caption(f"{len(videos)} live results · source: {st.session_state.video_source}")
         for video in videos:
             with st.container(border=True):
-                left, right = st.columns([1, 3])
+                left, right = st.columns([1, 3], vertical_alignment="center")
                 if video["thumbnail"]:
                     left.image(video["thumbnail"], width="stretch")
                 else:
@@ -265,16 +274,22 @@ def render_video_explorer() -> None:
                     f"{video['channel']} · {int(video['viewCount']):,} views · "
                     f"Trend score {video['score']}"
                 )
+                if right.button("Play this video", key=f"play_video_{video['videoId']}"):
+                    st.session_state.selected_video = video["videoId"]
 
-        if videos:
-            by_id = {video["videoId"]: video for video in videos}
-            selected_id = st.selectbox(
-                "Choose a video to play here",
-                options=list(by_id),
-                format_func=lambda video_id: by_id[video_id]["title"],
-                key="video_player_selection",
+        selected_video = next(
+            (
+                video for video in videos
+                if video["videoId"] == st.session_state.selected_video
+            ),
+            None,
+        )
+        if selected_video:
+            st.subheader(f"Now playing: {selected_video['title']}")
+            st.iframe(
+                f"https://www.youtube-nocookie.com/embed/{selected_video['videoId']}",
+                height=480,
             )
-            st.video(by_id[selected_id]["url"])
 
     st.divider()
     st.header("Find a reusable video source")
@@ -282,14 +297,11 @@ def render_video_explorer() -> None:
         "Search Wikimedia Commons for public-domain or Creative Commons BY/BY-SA videos. "
         "ClipGenius checks the listed license and downloads only files hosted by Wikimedia Commons."
     )
-    commons_topic = st.text_input(
-        "Topic for licensed video search",
-        value=topic,
-        key="commons_topic",
-    )
-    commons_query = commons_topic.strip() or topic.strip()
+    commons_query = topic.strip()
     if not commons_query:
         st.caption("Enter a topic above to search for reusable videos.")
+    else:
+        st.caption(f"Reusable-video search uses the topic above: {commons_query}")
     if st.button("Find open-licensed videos", disabled=not commons_query):
         try:
             with st.spinner("Searching reusable video sources..."):
@@ -297,8 +309,8 @@ def render_video_explorer() -> None:
             if not st.session_state.licensed_videos:
                 st.info(
                     "No matching reusable videos were found in the Commons results "
-                    "checked. Try a short, broad search such as “space” or “science”, "
-                    "or use an authorized video upload."
+                    "checked. Check the spelling, try a short, broad search such as "
+                    "“space” or “science”, or use an authorized video upload."
                 )
         except ValueError as exc:
             st.warning(str(exc))
@@ -308,6 +320,11 @@ def render_video_explorer() -> None:
 
     licensed_videos = st.session_state.licensed_videos
     if licensed_videos:
+        if licensed_videos[0].get("search_query"):
+            st.text(
+                f"Wikimedia suggested a spelling correction: "
+                f"{licensed_videos[0]['search_query']}"
+            )
         commons_by_title = {item["file_title"]: item for item in licensed_videos}
         selected_title = st.selectbox(
             "Preview a reusable video",
@@ -407,21 +424,37 @@ def render_transcription_studio() -> None:
             st.session_state.source_attribution = None
             st.session_state.transcript_segments = []
             st.session_state.transcript_sentences = []
+            st.session_state.transcript_revision += 1
             st.session_state.clip_start = None
             st.session_state.clip_end = None
             st.session_state.clip_path = None
+            st.session_state.clip_subtitles = []
+            st.session_state.clip_replacement_text = ""
+            st.session_state.clip_title = ""
+            st.session_state.clip_description = ""
             st.success(f"Saved {safe_name} for this session.")
         except (ValueError, OSError) as exc:
             st.error(str(exc))
+
     source = st.session_state.source_video
-    if source and Path(source).is_file():
-        st.success(f"Current source: {Path(source).name}")
+    if not source or not Path(source).is_file():
+        st.info("Choose a reusable source above or upload an authorized video to begin.")
+        return
+
+    video_column, transcript_column = st.columns([1, 1], gap="medium")
+    with video_column:
+        st.subheader("Source video")
+        st.video(source)
+        st.caption(Path(source).name)
         attribution = st.session_state.get("source_attribution")
         if attribution:
             st.caption(
                 f"Reusable source: {attribution['title']} · "
                 f"{attribution['license']}"
             )
+
+    with transcript_column:
+        st.subheader("Transcribe")
         model = st.selectbox("Whisper model", ["tiny", "base", "small"], index=0)
         st.caption(
             "The `tiny` model is quickest for testing. The model stays loaded between "
@@ -460,12 +493,16 @@ def render_transcription_studio() -> None:
                     model,
                     max_duration_seconds=15 if quick_preview else None,
                 )
-                st.session_state.transcript_segments = segments
                 sentences = split_sentences(segments)
+                st.session_state.transcript_segments = segments
                 st.session_state.transcript_sentences = sentences
-                st.session_state.edited_transcript = "\n".join(
-                    sentence["text"] for sentence in sentences
-                )
+                st.session_state.transcript_revision += 1
+                st.session_state.clip_start = None
+                st.session_state.clip_end = None
+                st.session_state.clip_subtitles = []
+                st.session_state.clip_path = None
+                st.session_state.clip_text = ""
+                st.session_state.clip_replacement_text = ""
                 if sentences:
                     progress.progress(100, text="Transcript ready")
                     st.success(f"Transcribed {len(sentences)} timestamped sentences.")
@@ -488,26 +525,57 @@ def render_transcription_studio() -> None:
                 st.error(str(exc))
             finally:
                 progress.empty()
-    if st.session_state.transcript_sentences:
-        st.subheader("Editable transcript")
-        st.text_area(
-            "Edit transcript text",
-            key="edited_transcript",
-            height=260,
-            help="Editing this text does not change the original speech or its timestamps.",
-        )
-        st.dataframe(
-            [
+
+        if st.session_state.transcript_sentences:
+            st.subheader("Edit transcript and captions")
+            rows = [
                 {
-                    "Start": f"{sentence['start']:.2f}s",
-                    "End": f"{sentence['end']:.2f}s",
-                    "Transcript sentence": sentence["text"],
+                    "Start (s)": sentence["start"],
+                    "End (s)": sentence["end"],
+                    "Caption text": sentence["text"],
                 }
                 for sentence in st.session_state.transcript_sentences
-            ],
-            width="stretch",
-            hide_index=True,
-        )
+            ]
+            edited_rows = st.data_editor(
+                rows,
+                width="stretch",
+                height=360,
+                hide_index=True,
+                num_rows="fixed",
+                key=f"transcript_editor_{st.session_state.transcript_revision}",
+                column_config={
+                    "Start (s)": st.column_config.NumberColumn(
+                        "Start (s)", format="%.2f", disabled=True
+                    ),
+                    "End (s)": st.column_config.NumberColumn(
+                        "End (s)", format="%.2f", disabled=True
+                    ),
+                    "Caption text": st.column_config.TextColumn(
+                        "Caption text",
+                        help="Edit a sentence to replace its subtitle; original audio remains unchanged.",
+                    ),
+                },
+            )
+            updated_sentences = [
+                {
+                    "start": float(row["Start (s)"]),
+                    "end": float(row["End (s)"]),
+                    "text": str(row["Caption text"]).strip(),
+                }
+                for row in edited_rows
+            ]
+            if updated_sentences != st.session_state.transcript_sentences:
+                st.session_state.transcript_sentences = updated_sentences
+                st.session_state.clip_start = None
+                st.session_state.clip_end = None
+                st.session_state.clip_subtitles = []
+                st.session_state.clip_path = None
+                st.session_state.clip_replacement_text = ""
+            else:
+                st.session_state.transcript_sentences = updated_sentences
+            st.caption(
+                "Edits change the exported captions only. The original video speech is kept."
+            )
 
 
 def render_clip_editor() -> None:
@@ -521,7 +589,10 @@ def render_clip_editor() -> None:
     if not sentences:
         st.warning("Transcribe your uploaded video in Transcription Studio first.")
         return
-    labels = [f"{item['start']:.1f}s — {item['text']}" for item in sentences]
+    labels = [
+        f"{item['start']:.1f}s — {item['text'] or '[caption removed]'}"
+        for item in sentences
+    ]
     chosen_labels = st.multiselect("Select spoken sentences", labels)
     custom_text = st.text_input(
         "Or enter a phrase to locate in the transcript",
@@ -531,7 +602,9 @@ def render_clip_editor() -> None:
         sentence for label, sentence in zip(labels, sentences) if label in chosen_labels
     ]
     if custom_text.strip():
-        match = find_matching_span(custom_text, sentences)
+        match = find_matching_span(
+            custom_text, [sentence for sentence in sentences if sentence["text"]]
+        )
         if match:
             selected.append(match)
             st.caption(f"Closest spoken match: “{match['text']}”")
@@ -546,13 +619,41 @@ def render_clip_editor() -> None:
     if end - start > 180:
         st.error("Choose a selection no longer than 180 seconds.")
         return
-    if st.button("Prepare clip selection", type="primary"):
+    replacement_text = st.text_area(
+        "Replace the subtitle text for this whole clip (optional)",
+        key="clip_replacement_text",
+        help=(
+            "This changes the on-screen subtitle only. The original source audio "
+            "remains unchanged."
+        ),
+    )
+    if replacement_text.strip():
+        st.caption("The replacement will appear as a subtitle for the selected clip.")
+    if st.button("Apply selection and caption", type="primary"):
         st.session_state.clip_start = start
         st.session_state.clip_end = end
-        st.session_state.clip_text = " ".join(sentence["text"] for sentence in selected)
-        st.session_state.clip_subtitles = subtitle_entries(sentences, start, end)
+        transcript_text = " ".join(
+            sentence["text"] for sentence in selected if sentence["text"]
+        )
+        st.session_state.clip_text = replacement_text.strip() or transcript_text
+        if replacement_text.strip():
+            st.session_state.clip_subtitles = [
+                {
+                    "start": 0.0,
+                    "end": end - start,
+                    "text": replacement_text.strip(),
+                }
+            ]
+        else:
+            st.session_state.clip_subtitles = subtitle_entries(
+                [sentence for sentence in sentences if sentence["text"]],
+                start,
+                end,
+            )
         st.session_state.clip_path = None
-        st.success("Selection saved. Continue to Export Studio below to render your clip.")
+        st.success(
+            "Selection saved. The original audio will be preserved; continue to Export Studio."
+        )
     if st.session_state.clip_start is not None:
         st.info(
             f"Saved selection: {st.session_state.clip_start:.2f}s – "
@@ -566,77 +667,91 @@ def render_export_studio() -> None:
     if st.session_state.clip_start is None:
         st.warning("Choose and prepare a transcript selection in Clip Editor first.")
         return
-    st.write(
-        f"Ready to render **{st.session_state.clip_end - st.session_state.clip_start:.1f}s** "
-        "as a vertical 9:16 MP4 with synchronized subtitles."
-    )
-    if st.button("Suggest title and description"):
-        try:
-            title, description, source = generate_metadata(
-                st.session_state.clip_text, _api_key("GEMINI_API_KEY")
-            )
-            st.session_state.clip_title = title
-            st.session_state.clip_description = description
-            st.session_state.metadata_source = source
-        except RuntimeError as exc:
-            logger.warning("AI metadata generation unavailable: %s", exc)
-            st.error(str(exc))
-    st.text_input("Clip title", key="clip_title")
-    st.text_area("Clip description", key="clip_description", height=100)
-    st.caption(f"Metadata source: {st.session_state.get('metadata_source', 'not generated')}")
-    if st.button("Render vertical MP4", type="primary"):
-        source = st.session_state.source_video
-        if not source or not Path(source).is_file():
-            st.error("The original uploaded video is no longer available. Upload it again.")
-            return
-        try:
-            with st.spinner("Rendering with FFmpeg..."):
-                output = _workdir() / "clipgenius_vertical.mp4"
-                clip_path = create_vertical_clip(
-                    source,
-                    st.session_state.clip_start,
-                    st.session_state.clip_end,
-                    st.session_state.get("clip_subtitles", []),
-                    output,
-                )
-            st.session_state.clip_path = str(clip_path)
-            st.success("Your clip is ready.")
-        except (RuntimeError, OSError, ValueError) as exc:
-            logger.exception("Clip rendering failed")
-            st.error(str(exc))
-    clip_path = st.session_state.clip_path
-    if clip_path and Path(clip_path).is_file():
-        st.video(clip_path)
-        with Path(clip_path).open("rb") as file:
-            st.download_button(
-                "Download MP4",
-                file,
-                file_name="clipgenius_vertical.mp4",
-                mime="video/mp4",
-                type="primary",
-            )
-        st.caption(
-            "For your own use or content you are authorized to edit. ClipGenius does not "
-            "download or grant rights to third-party material."
+    settings_column, preview_column = st.columns([1, 1], gap="medium")
+    with settings_column:
+        st.write(
+            f"Ready to render **{st.session_state.clip_end - st.session_state.clip_start:.1f}s** "
+            "as a vertical 9:16 MP4 with synchronized subtitles."
         )
-        attribution = st.session_state.get("source_attribution")
-        if attribution:
-            artist = attribution.get("artist") or attribution.get("credit") or "Creator not listed"
-            attribution_text = (
-                f"Title: {attribution['title']}\n"
-                f"Creator: {artist}\n"
-                f"Source: {attribution['page_url']}\n"
-                f"License: {attribution['license']}\n"
-                f"License details: {attribution['license_url']}\n"
-                "Changes: trimmed, cropped to vertical 9:16, and subtitled by ClipGenius AI.\n"
+        if st.button("Suggest title and description"):
+            try:
+                title, description, source = generate_metadata(
+                    st.session_state.clip_text, _api_key("GEMINI_API_KEY")
+                )
+                st.session_state.clip_title = title
+                st.session_state.clip_description = description
+                st.session_state.metadata_source = source
+            except RuntimeError as exc:
+                logger.warning("AI metadata generation unavailable: %s", exc)
+                st.error(str(exc))
+        st.text_input("Clip title", key="clip_title")
+        st.text_area("Clip description", key="clip_description", height=100)
+        st.caption(f"Metadata source: {st.session_state.get('metadata_source', 'not generated')}")
+        st.checkbox("Add title overlay", key="clip_show_title")
+        st.checkbox("Add subtle fade in/out", key="clip_fade")
+        if st.button("Render vertical MP4", type="primary"):
+            source = st.session_state.source_video
+            if not source or not Path(source).is_file():
+                st.error("The original uploaded video is no longer available. Upload it again.")
+                return
+            try:
+                with st.spinner("Rendering with FFmpeg..."):
+                    output = _workdir() / "clipgenius_vertical.mp4"
+                    clip_path = create_vertical_clip(
+                        source,
+                        st.session_state.clip_start,
+                        st.session_state.clip_end,
+                        st.session_state.get("clip_subtitles", []),
+                        output,
+                        title=(
+                            st.session_state.clip_title
+                            if st.session_state.clip_show_title
+                            else ""
+                        ),
+                        fade=st.session_state.clip_fade,
+                    )
+                st.session_state.clip_path = str(clip_path)
+                st.success("Your clip is ready.")
+            except (RuntimeError, OSError, ValueError) as exc:
+                logger.exception("Clip rendering failed")
+                st.error(str(exc))
+
+    with preview_column:
+        clip_path = st.session_state.clip_path
+        if clip_path and Path(clip_path).is_file():
+            st.video(clip_path)
+            with Path(clip_path).open("rb") as file:
+                st.download_button(
+                    "Download MP4",
+                    file,
+                    file_name="clipgenius_vertical.mp4",
+                    mime="video/mp4",
+                    type="primary",
+                )
+            st.caption(
+                "For your own use or content you are authorized to edit. ClipGenius does not "
+                "download or grant rights to third-party material."
             )
-            st.info("This source has a reuse license. Keep its attribution with any reuse.")
-            st.download_button(
-                "Download source attribution",
-                data=attribution_text,
-                file_name="clipgenius_attribution.txt",
-                mime="text/plain",
-            )
+            attribution = st.session_state.get("source_attribution")
+            if attribution:
+                artist = attribution.get("artist") or attribution.get("credit") or "Creator not listed"
+                attribution_text = (
+                    f"Title: {attribution['title']}\n"
+                    f"Creator: {artist}\n"
+                    f"Source: {attribution['page_url']}\n"
+                    f"License: {attribution['license']}\n"
+                    f"License details: {attribution['license_url']}\n"
+                    "Changes: trimmed, cropped to vertical 9:16, and subtitled by ClipGenius AI.\n"
+                )
+                st.info("This source has a reuse license. Keep its attribution with any reuse.")
+                st.download_button(
+                    "Download source attribution",
+                    data=attribution_text,
+                    file_name="clipgenius_attribution.txt",
+                    mime="text/plain",
+                )
+        else:
+            st.info("Your rendered video preview will appear here.")
 
 
 def render_cleanup() -> None:
