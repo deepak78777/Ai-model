@@ -711,6 +711,38 @@ class ClipTests(unittest.TestCase):
             self.assertIn(r"{\an8}{\b1}Lesson (1)", subtitle_text)
             self.assertIn("Caption", subtitle_text)
 
+    def test_clean_render_does_not_burn_captions_into_video(self):
+        from clipgenius.clip_builder import create_vertical_clip
+
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source.mp4"
+            output = Path(folder) / "output.mp4"
+            source.write_bytes(b"source")
+            output.with_suffix(".srt").write_text("stale captions", encoding="utf-8")
+
+            def fake_run(command, **_kwargs):
+                Path(command[-1]).write_bytes(b"rendered")
+                return Mock(returncode=0, stderr="")
+
+            with (
+                patch("clipgenius.clip_builder.get_ffmpeg_path", return_value="ffmpeg"),
+                patch("clipgenius.clip_builder.subprocess.run", side_effect=fake_run) as run,
+            ):
+                create_vertical_clip(
+                    source,
+                    2.0,
+                    5.0,
+                    [{"start": 0.0, "end": 3.0, "text": "Panel caption only"}],
+                    output,
+                    burn_subtitles=False,
+                )
+
+            filter_graph = run.call_args.args[0][
+                run.call_args.args[0].index("-vf") + 1
+            ]
+            self.assertNotIn("subtitles=", filter_graph)
+            self.assertFalse(output.with_suffix(".srt").exists())
+
     def test_trend_score_is_finite(self):
         self.assertGreater(_trend_score(1000, 25, "2025-01-01T00:00:00Z"), 0)
 
@@ -840,6 +872,10 @@ class TranscriptionUiTests(unittest.TestCase):
             app.session_state["transcript_sentences"][0]["text"],
             "Replacement caption.",
         )
+        self.assertEqual(
+            app.session_state["original_transcript_sentences"][0]["text"],
+            "Original words.",
+        )
         self.assertIsNone(app.session_state["clip_start"])
         self.assertFalse(app.exception)
 
@@ -891,6 +927,52 @@ class TranscriptionUiTests(unittest.TestCase):
         self.assertFalse(
             any("Transcribed 0" in item.value for item in app.success)
         )
+        self.assertFalse(app.exception)
+
+
+class ExportStudioUiTests(unittest.TestCase):
+    def test_export_shows_both_caption_versions_and_renders_clean_video(self):
+        page = Path(__file__).resolve().parents[1] / "pages" / "05_Export_Studio.py"
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source.mp4"
+            source.write_bytes(b"placeholder")
+            app = AppTest.from_file(str(page), default_timeout=30)
+            app.session_state["source_video"] = str(source)
+            app.session_state["clip_start"] = 1.0
+            app.session_state["clip_end"] = 2.5
+            app.session_state["original_transcript_sentences"] = [
+                {"start": 1.0, "end": 2.5, "text": "Original caption."}
+            ]
+            app.session_state["transcript_sentences"] = [
+                {"start": 1.0, "end": 2.5, "text": "Edited transcript."}
+            ]
+            app.session_state["clip_subtitles"] = [
+                {"start": 0.0, "end": 1.5, "text": "Replacement caption."}
+            ]
+            app.session_state["clip_text"] = "Replacement caption."
+            app.run()
+
+            captions = {area.label: area.value for area in app.text_area}
+            self.assertIn("Original caption.", captions["Original captions"])
+            self.assertIn("Replacement caption.", captions["Replacement captions"])
+            self.assertTrue(any(text.value == "Video" for text in app.subheader))
+
+            def fake_render(_source, _start, _end, subtitle_entries, output, **kwargs):
+                Path(output).write_bytes(b"rendered clean video")
+                return Path(output)
+
+            with (
+                patch("clipgenius.ui.create_vertical_clip", side_effect=fake_render) as render,
+                patch("clipgenius.ui._workdir", return_value=Path(folder)),
+            ):
+                next(
+                    button for button in app.button
+                    if button.label == "Render clean vertical MP4"
+                ).click().run()
+
+        self.assertEqual(render.call_args.args[3], [])
+        self.assertFalse(render.call_args.kwargs["burn_subtitles"])
+        self.assertEqual(app.session_state["clip_path"], str(Path(folder) / "clipgenius_vertical.mp4"))
         self.assertFalse(app.exception)
 
 

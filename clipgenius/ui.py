@@ -50,6 +50,7 @@ def _init_state() -> None:
         "source_attribution": None,
         "transcript_segments": [],
         "transcript_sentences": [],
+        "original_transcript_sentences": [],
         "transcript_revision": 0,
         "clip_path": None,
         "clip_start": None,
@@ -59,14 +60,24 @@ def _init_state() -> None:
         "clip_replacement_text": "",
         "clip_title": "",
         "clip_description": "",
-        "clip_show_title": True,
         "clip_fade": True,
+        "clip_export_mode": "burned_subtitles",
         "workdir": None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
 
+    if (
+        not st.session_state.original_transcript_sentences
+        and st.session_state.transcript_sentences
+    ):
+        st.session_state.original_transcript_sentences = [
+            dict(sentence) for sentence in st.session_state.transcript_sentences
+        ]
+    if st.session_state.clip_export_mode != "clean_video":
+        st.session_state.clip_path = None
+        st.session_state.clip_export_mode = "clean_video"
     if st.session_state.get("topic_source") == "demo":
         st.session_state.topics = []
         st.session_state.topic_source = None
@@ -135,6 +146,7 @@ def _use_licensed_video(selected_media: dict[str, Any]) -> None:
         }
         st.session_state.transcript_segments = []
         st.session_state.transcript_sentences = []
+        st.session_state.original_transcript_sentences = []
         st.session_state.transcript_revision += 1
         st.session_state.clip_start = None
         st.session_state.clip_end = None
@@ -424,6 +436,7 @@ def render_transcription_studio() -> None:
             st.session_state.source_attribution = None
             st.session_state.transcript_segments = []
             st.session_state.transcript_sentences = []
+            st.session_state.original_transcript_sentences = []
             st.session_state.transcript_revision += 1
             st.session_state.clip_start = None
             st.session_state.clip_end = None
@@ -495,6 +508,9 @@ def render_transcription_studio() -> None:
                 )
                 sentences = split_sentences(segments)
                 st.session_state.transcript_segments = segments
+                st.session_state.original_transcript_sentences = [
+                    dict(sentence) for sentence in sentences
+                ]
                 st.session_state.transcript_sentences = sentences
                 st.session_state.transcript_revision += 1
                 st.session_state.clip_start = None
@@ -667,12 +683,37 @@ def render_export_studio() -> None:
     if st.session_state.clip_start is None:
         st.warning("Choose and prepare a transcript selection in Clip Editor first.")
         return
-    settings_column, preview_column = st.columns([1, 1], gap="medium")
+    clip_duration = st.session_state.clip_end - st.session_state.clip_start
+    st.write(
+        f"Ready to render **{clip_duration:.1f}s** as a clean vertical 9:16 MP4. "
+        "Original and replacement captions stay beside the video, not on it."
+    )
+    settings_column, metadata_column = st.columns([1, 2], gap="medium")
     with settings_column:
-        st.write(
-            f"Ready to render **{st.session_state.clip_end - st.session_state.clip_start:.1f}s** "
-            "as a vertical 9:16 MP4 with synchronized subtitles."
-        )
+        st.checkbox("Add subtle fade in/out", key="clip_fade")
+        if st.button("Render clean vertical MP4", type="primary"):
+            source = st.session_state.source_video
+            if not source or not Path(source).is_file():
+                st.error("The original uploaded video is no longer available. Upload it again.")
+            else:
+                try:
+                    with st.spinner("Rendering a clean video with FFmpeg..."):
+                        output = _workdir() / "clipgenius_vertical.mp4"
+                        clip_path = create_vertical_clip(
+                            source,
+                            st.session_state.clip_start,
+                            st.session_state.clip_end,
+                            [],
+                            output,
+                            fade=st.session_state.clip_fade,
+                            burn_subtitles=False,
+                        )
+                    st.session_state.clip_path = str(clip_path)
+                    st.success("Your clean video is ready.")
+                except (RuntimeError, OSError, ValueError) as exc:
+                    logger.exception("Clip rendering failed")
+                    st.error(str(exc))
+    with metadata_column:
         if st.button("Suggest title and description"):
             try:
                 title, description, source = generate_metadata(
@@ -686,72 +727,100 @@ def render_export_studio() -> None:
                 st.error(str(exc))
         st.text_input("Clip title", key="clip_title")
         st.text_area("Clip description", key="clip_description", height=100)
-        st.caption(f"Metadata source: {st.session_state.get('metadata_source', 'not generated')}")
-        st.checkbox("Add title overlay", key="clip_show_title")
-        st.checkbox("Add subtle fade in/out", key="clip_fade")
-        if st.button("Render vertical MP4", type="primary"):
-            source = st.session_state.source_video
-            if not source or not Path(source).is_file():
-                st.error("The original uploaded video is no longer available. Upload it again.")
-                return
-            try:
-                with st.spinner("Rendering with FFmpeg..."):
-                    output = _workdir() / "clipgenius_vertical.mp4"
-                    clip_path = create_vertical_clip(
-                        source,
-                        st.session_state.clip_start,
-                        st.session_state.clip_end,
-                        st.session_state.get("clip_subtitles", []),
-                        output,
-                        title=(
-                            st.session_state.clip_title
-                            if st.session_state.clip_show_title
-                            else ""
-                        ),
-                        fade=st.session_state.clip_fade,
-                    )
-                st.session_state.clip_path = str(clip_path)
-                st.success("Your clip is ready.")
-            except (RuntimeError, OSError, ValueError) as exc:
-                logger.exception("Clip rendering failed")
-                st.error(str(exc))
+        st.caption(
+            "Title and description are metadata only; they are not added to the video. "
+            f"Metadata source: {st.session_state.get('metadata_source', 'not generated')}"
+        )
 
-    with preview_column:
-        clip_path = st.session_state.clip_path
-        if clip_path and Path(clip_path).is_file():
-            st.video(clip_path)
-            with Path(clip_path).open("rb") as file:
-                st.download_button(
-                    "Download MP4",
-                    file,
-                    file_name="clipgenius_vertical.mp4",
-                    mime="video/mp4",
-                    type="primary",
+    st.divider()
+    video_column, original_column, replacement_column = st.columns(
+        [1.2, 1, 1], gap="medium"
+    )
+    clip_path = st.session_state.clip_path
+    preview_path = (
+        clip_path
+        if clip_path and Path(clip_path).is_file()
+        else st.session_state.source_video
+    )
+    with video_column:
+        st.subheader("Video")
+        if preview_path and Path(preview_path).is_file():
+            st.video(preview_path)
+            if clip_path and Path(clip_path).is_file():
+                with Path(clip_path).open("rb") as file:
+                    st.download_button(
+                        "Download clean MP4",
+                        file,
+                        file_name="clipgenius_vertical.mp4",
+                        mime="video/mp4",
+                        type="primary",
+                    )
+                st.caption(
+                    "For content you are authorized to edit. ClipGenius does not download "
+                    "or grant rights to third-party material."
                 )
-            st.caption(
-                "For your own use or content you are authorized to edit. ClipGenius does not "
-                "download or grant rights to third-party material."
-            )
-            attribution = st.session_state.get("source_attribution")
-            if attribution:
-                artist = attribution.get("artist") or attribution.get("credit") or "Creator not listed"
-                attribution_text = (
-                    f"Title: {attribution['title']}\n"
-                    f"Creator: {artist}\n"
-                    f"Source: {attribution['page_url']}\n"
-                    f"License: {attribution['license']}\n"
-                    f"License details: {attribution['license_url']}\n"
-                    "Changes: trimmed, cropped to vertical 9:16, and subtitled by ClipGenius AI.\n"
-                )
-                st.info("This source has a reuse license. Keep its attribution with any reuse.")
-                st.download_button(
-                    "Download source attribution",
-                    data=attribution_text,
-                    file_name="clipgenius_attribution.txt",
-                    mime="text/plain",
-                )
+            else:
+                st.caption("Source preview. Render to preview the selected clean clip.")
         else:
-            st.info("Your rendered video preview will appear here.")
+            st.info("The source video is no longer available. Upload it again.")
+
+        attribution = st.session_state.get("source_attribution")
+        if attribution:
+            artist = attribution.get("artist") or attribution.get("credit") or "Creator not listed"
+            attribution_text = (
+                f"Title: {attribution['title']}\n"
+                f"Creator: {artist}\n"
+                f"Source: {attribution['page_url']}\n"
+                f"License: {attribution['license']}\n"
+                f"License details: {attribution['license_url']}\n"
+                "Changes: trimmed and cropped to vertical 9:16 by ClipGenius AI.\n"
+            )
+            st.download_button(
+                "Download source attribution",
+                data=attribution_text,
+                file_name="clipgenius_attribution.txt",
+                mime="text/plain",
+            )
+
+    original_entries = subtitle_entries(
+        st.session_state.original_transcript_sentences,
+        st.session_state.clip_start,
+        st.session_state.clip_end,
+    )
+    replacement_entries = st.session_state.get("clip_subtitles", [])
+
+    def format_caption_entries(entries: list[dict[str, Any]]) -> str:
+        return "\n".join(
+            f"{entry['start']:.2f}s–{entry['end']:.2f}s  {entry['text']}"
+            for entry in entries
+            if str(entry.get("text", "")).strip()
+        )
+
+    original_text = format_caption_entries(original_entries)
+    replacement_text = format_caption_entries(replacement_entries)
+    with original_column:
+        st.text_area(
+            "Original captions",
+            value=original_text,
+            placeholder="No original captions in this selection.",
+            height=440,
+            disabled=True,
+            key=(
+                f"original_captions_{st.session_state.transcript_revision}_"
+                f"{abs(hash(original_text))}"
+            ),
+        )
+    with replacement_column:
+        st.text_area(
+            "Replacement captions",
+            value=replacement_text,
+            placeholder="No replacement captions in this selection.",
+            height=440,
+            disabled=True,
+            key=(
+                f"replacement_captions_{abs(hash(replacement_text))}"
+            ),
+        )
 
 
 def render_cleanup() -> None:

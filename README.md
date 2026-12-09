@@ -18,8 +18,9 @@ be played in-app but are not downloaded.
 - Transcribes uploaded media with CPU-friendly Faster-Whisper and displays editable
   text alongside timestamped sentences.
 - Finds the corresponding spoken sentence for a selection or close custom phrase.
-- Uses FFmpeg to trim the source, crop it to 9:16, burn synchronized subtitles, and
-  export a downloadable MP4.
+- Uses FFmpeg to trim and crop a clean 9:16 MP4; Export Studio compares the video,
+  original captions, and replacement captions side by side without burning captions
+  into the video.
 - Generates titles and descriptions with Gemini.
 - Shows clear setup/API errors instead of substituting hardcoded topic, video, or
   metadata examples when a service is unavailable.
@@ -194,8 +195,9 @@ empty placeholders.
    sentence; invented text cannot be cut from source audio. Optionally enter replacement
    subtitle text to replace the captions for the selected clip while keeping its source
    audio.
-7. In **Export Studio**, optionally generate metadata, enable the title overlay and
-   subtle video fade effects as desired, then render and download the vertical MP4.
+7. In **Export Studio**, compare the clean video, original captions, and replacement
+   captions side by side. Optionally generate metadata and add a subtle fade, then render
+   and download the clean vertical MP4. Captions are not burned into the video.
 8. Use **Clear session media and reset** when finished to remove this session's
    temporary source and render files.
 

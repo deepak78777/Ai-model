@@ -48,8 +48,9 @@ def create_vertical_clip(
     height: int = 1920,
     title: str = "",
     fade: bool = False,
+    burn_subtitles: bool = True,
 ) -> Path:
-    """Trim an authorized local video, crop to 9:16, and burn synchronized subtitles."""
+    """Trim and crop an authorized local video, optionally burning captions."""
     ffmpeg = get_ffmpeg_path()
     if not ffmpeg:
         raise RuntimeError(
@@ -61,22 +62,26 @@ def create_vertical_clip(
     source, output = Path(video_path), Path(output_path)
     if not source.is_file():
         raise FileNotFoundError(f"Uploaded source video was not found: {source.name}")
+    if title.strip() and not burn_subtitles:
+        raise ValueError("Title overlays require subtitle rendering to be enabled.")
     output.parent.mkdir(parents=True, exist_ok=True)
     subtitle_path = output.with_suffix(".srt")
-    entries = list(subtitle_entries)
-    clean_title = " ".join(title.replace("{", "(").replace("}", ")").split())
-    if clean_title:
-        entries.insert(
-            0,
-            {
-                "start": 0.0,
-                "end": min(duration, 3.0),
-                "text": "{\\an8}{\\b1}" + clean_title,
-            },
-        )
-    write_srt(entries, subtitle_path)
+    if burn_subtitles:
+        entries = list(subtitle_entries)
+        clean_title = " ".join(title.replace("{", "(").replace("}", ")").split())
+        if clean_title:
+            entries.insert(
+                0,
+                {
+                    "start": 0.0,
+                    "end": min(duration, 3.0),
+                    "text": "{\\an8}{\\b1}" + clean_title,
+                },
+            )
+        write_srt(entries, subtitle_path)
+    else:
+        subtitle_path.unlink(missing_ok=True)
 
-    subtitle_filter_path = subtitle_path.resolve().as_posix().replace(":", r"\:")
     filters = []
     if fade:
         fade_duration = min(0.35, duration / 2)
@@ -91,14 +96,16 @@ def create_vertical_clip(
             f"scale={width}:{height}:force_original_aspect_ratio=increase",
             f"crop={width}:{height}",
             "setsar=1",
-            (
-                f"subtitles='{subtitle_filter_path}':"
-                "force_style='FontName=Arial,FontSize=22,PrimaryColour=&H00FFFFFF,"
-                "OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,"
-                "Alignment=2,MarginV=100'"
-            ),
         ]
     )
+    if burn_subtitles:
+        subtitle_filter_path = subtitle_path.resolve().as_posix().replace(":", r"\:")
+        filters.append(
+            f"subtitles='{subtitle_filter_path}':"
+            "force_style='FontName=Arial,FontSize=22,PrimaryColour=&H00FFFFFF,"
+            "OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,"
+            "Alignment=2,MarginV=100'"
+        )
     filter_graph = ",".join(filters)
     command = [
         ffmpeg,
